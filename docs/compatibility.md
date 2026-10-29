@@ -183,14 +183,78 @@ episodes; a duplicate episode was skipped (unlike Jellyfin). Members are ordered
 4. **Linking (P-8):** Emby self-link from the user menu; Jellyfin admin-initiated.
 5. **Episode identity (B3/B4):** both hosts expose the episode's own Tvdb/Tmdb/Imdb ids. A multi-episode file
    carries only its first episode's ids, so it is reported as unsupported.
-6. **Completion detection:** the `PlaybackStopped` event with `PlayedToCompletion` (or the server's
-   `PlaybackFinished` save) per `PlaySessionId`. The `PlaybackStart` save already increments PlayCount, so
-   PlayCount is never evidence of a completed watch.
+6. **Completion detection:** ONLY the `PlaybackStopped` event with `PlayedToCompletion = true`, one decision per
+   (installation, server user, `PlaySessionId`). The `PlaybackFinished` save also fires for INCOMPLETE stops (see the
+   follow-up), and the `PlaybackStart` save already increments PlayCount, so neither save is evidence of a completed
+   watch. On Premium every stop, incomplete ones included, goes through scrobble and MP decides.
 7. **Field changes:** compare fields, never trust the save reason alone (favorite and likes share
    `UpdateUserRating`; Emby client edits arrive as `Import`).
-8. **Ratings:** Jellyfin couples Likes and Rating (a thumbs-up writes 10), so Likes-driven changes are not exported.
-   Emby has no client rating path, so the value of ratings OUT on Emby is an owner question.
+8. **Ratings:** decided by the verified save reason plus the changed fields, never by the value (see the
+   follow-up).
+   - Jellyfin: a numeric rating is exported only from an `UpdateUserData` save whose Rating changed;
+     `UpdateUserRating` saves export only an IsFavorite change, never their Rating side effect (thumbs).
+   - Emby has no client rating path, so the value of ratings OUT on Emby is an owner question (P-12).
 9. **Versions:** one item with several sources on Jellyfin; possibly several items on Emby. The mapper is
    one-to-many.
-10. **Trakt (P-6):** readable on both, with the per-host definitions above.
+10. **Trakt (P-6):** the settings are readable on both, but reading them does not prove what they disable. **7.0.0
+    rule: MP sync for a server user is blocked while that user has a native Trakt connection on that server**
+    (Jellyfin: a TraktUser with this LinkedMbUserId and an AccessToken; Emby: the typed setting `trakt` with an
+    AccessToken), whatever the flags say. Unlinking Trakt there unblocks it. Unknown shapes block.
 11. **Short media:** smokes use media longer than 300 s, or lower `MinResumeDurationSeconds`.
+
+## Follow-up (after the buddy review)
+
+**Diagnostic routes are redacted.** The Trakt routes return credential-presence booleans and flags only, never
+tokens.
+
+**Real SQLite on both hosts:** one plugin-owned file, WAL, `synchronous=FULL`, no shipped native assets.
+
+| Step | Jellyfin (Microsoft.Data.Sqlite 10.0.14, SQLite 3.53.3) | Emby (SQLitePCL.pretty 1.2.2) |
+| --- | --- | --- |
+| Two related rows in one transaction | both committed | both committed |
+| An explicit rollback | the row absent | the row absent |
+| `docker kill` while a transaction holds an uncommitted row | absent after restart | absent after restart |
+| `docker kill` right after a commit | present after restart | present after restart |
+
+**Storage decision:** a transactional `IStore` with two adapters is proven.
+
+**Incomplete vs complete stop** (a 400 s file, longer than the minimum resume duration; identical on both hosts):
+
+| Play | Saves | `PlaybackStopped` |
+| --- | --- | --- |
+| stopped at 120 s | PlaybackStart (PlayCount 1) → PlaybackProgress (pos 60 s) → **PlaybackFinished with Played false, pos 120 s** | `PlayedToCompletion: false` |
+| stopped at 390 s | PlaybackStart (**PlayCount 2**) → PlaybackProgress → PlaybackFinished with Played true, pos 0 | `PlayedToCompletion: true` |
+
+- `PlaybackFinished` is NOT a completion signal.
+- PlayCount counts started plays, so abandoned ones count too.
+
+**Jellyfin rating and likes, one item, in order:**
+
+| Action | Reason | Rating | Likes |
+| --- | --- | --- | --- |
+| numeric 8.5 (`POST /UserItems/{id}/UserData`) | UpdateUserData | 8.5 | true (side effect) |
+| thumbs-up (`?likes=true`) | UpdateUserRating | **10** | true (unchanged) |
+| numeric 10 | UpdateUserData | 10 | true |
+| thumbs-down (`?likes=false`) | UpdateUserRating | **1** | false |
+| clear likes (`DELETE /UserItems/{id}/Rating`) | UpdateUserRating | null | null |
+| numeric 6 | UpdateUserData | 6 | false (side effect) |
+| numeric null | UpdateUserData | **6 (a null cannot clear it)** | false |
+| favorite only | UpdateUserRating | 6 (unchanged) | false |
+
+**Rating rule (adopted):**
+- Numeric export only from `UpdateUserData` with a changed Rating.
+- `UpdateUserRating` exports only an IsFavorite change.
+- A thumbs value (10 or 1) never becomes an MP rating.
+- A rating removal from Jellyfin is never exported, because the pinned client paths cannot clear a numeric rating,
+  only a thumbs value.
+
+**Two items with the same provider ids** (`Twin A` / `Twin B`, TMDB 550 + IMDb tt0137523), marking Twin B played:
+- **Jellyfin:** separate user data. Twin B is played, Twin A is unchanged, even though both report the user-data key
+  "550". One callback (Twin B).
+- **Emby:** SHARED user data. Both report played/count 1, with TWO callbacks (Twin B, then Twin A, both
+  `TogglePlayed`).
+- **Mapping input:**
+  - Exports are deduplicated per MP title per user action: Emby fans one action out into a callback per copy.
+  - An MP → server application targets one item per user-data key on Emby (applying it to one copy changes them
+    all) and every item on Jellyfin. Intents are keyed accordingly.
+  - Resume stays bound to the exact item/version on both.

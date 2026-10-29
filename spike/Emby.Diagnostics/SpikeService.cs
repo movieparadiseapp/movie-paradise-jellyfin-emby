@@ -167,7 +167,26 @@ namespace MovieParadise.Spike.Emby
         {
             var user = Caller()!;
             var setting = _users.GetTypedUserSetting(user.InternalId, "trakt");
-            return setting == null ? "null" : System.Text.Json.JsonSerializer.Serialize(setting, setting.GetType());
+            if (setting == null)
+            {
+                return "null";
+            }
+            // Redacted: credential presence and the boolean/flag fields only, never the tokens or PIN.
+            var props = setting.GetType().GetProperties();
+            var outFlags = new System.Collections.Generic.Dictionary<string, object?>();
+            foreach (var pr in props)
+            {
+                var v = pr.GetValue(setting);
+                if (pr.Name == "AccessToken" || pr.Name == "RefreshToken" || pr.Name == "PIN")
+                {
+                    outFlags["has" + pr.Name] = v is string str && str.Length > 0;
+                }
+                else if (v is bool || pr.Name == "LinkedMbUserId")
+                {
+                    outFlags[pr.Name] = v;
+                }
+            }
+            return System.Text.Json.JsonSerializer.Serialize(outFlags);
         }
 
         public object Get(PluginsRequest request)
@@ -179,7 +198,7 @@ namespace MovieParadise.Spike.Emby
             {
                 plugins = _host.Plugins.Select(p => new { p.Name, p.Id, version = p.Version.ToString() }),
                 configs,
-                trakt = trakt == null ? null : File.ReadAllText(Path.Combine(dir, trakt)),
+                traktConfigFile = trakt,
             };
         }
     }

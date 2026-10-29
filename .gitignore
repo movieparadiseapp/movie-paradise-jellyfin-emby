@@ -5,3 +5,5 @@ obj/
 smoke/data/
 smoke/media/
 smoke/out/
+# Server binaries copied from pinned images for compile-time references only; never committed (not ours to redistribute).
+spike/lib/

@@ -162,11 +162,25 @@ public sealed class SpikeController : ControllerBase
             ? Directory.GetFiles(_paths.PluginConfigurationsPath).Select(Path.GetFileName).ToList()
             : new List<string?>();
         var traktPath = Path.Combine(_paths.PluginConfigurationsPath, "Trakt.xml");
+        // Redacted: per-user flags and whether a credential is present, never the tokens.
+        object? trakt = null;
+        if (System.IO.File.Exists(traktPath))
+        {
+            var doc = System.Xml.Linq.XDocument.Load(traktPath);
+            trakt = doc.Descendants("TraktUser").Select(u => new
+            {
+                linkedUser = u.Element("LinkedMbUserId")?.Value,
+                hasAccessToken = !string.IsNullOrEmpty(u.Element("AccessToken")?.Value),
+                flags = u.Elements()
+                    .Where(e => e.Name.LocalName != "AccessToken" && e.Name.LocalName != "RefreshToken" && e.Name.LocalName != "LinkedMbUserId")
+                    .ToDictionary(e => e.Name.LocalName, e => e.Value),
+            }).ToList();
+        }
         return new
         {
             plugins = _plugins.Plugins.Select(p => new { p.Name, p.Id, p.Version, status = p.Manifest.Status.ToString() }),
             configs,
-            trakt = System.IO.File.Exists(traktPath) ? System.IO.File.ReadAllText(traktPath) : null,
+            trakt,
         };
     }
 }

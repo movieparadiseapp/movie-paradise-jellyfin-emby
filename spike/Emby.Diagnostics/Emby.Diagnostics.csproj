@@ -12,6 +12,11 @@
     <PackageReference Include="System.Text.Json" Version="8.0.5" ExcludeAssets="runtime" PrivateAssets="all" />
     <PackageReference Include="System.Memory" Version="4.6.0" ExcludeAssets="runtime" PrivateAssets="all" />
   </ItemGroup>
+  <!-- Compile-only: Emby's own SQLite assemblies, copied from the pinned image (never shipped). -->
+  <ItemGroup>
+    <Reference Include="SQLitePCL.pretty"><HintPath>../lib/emby-4.9.1.90/SQLitePCL.pretty.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="SQLitePCLRawEx.core"><HintPath>../lib/emby-4.9.1.90/SQLitePCLRawEx.core.dll</HintPath><Private>false</Private></Reference>
+  </ItemGroup>
   <ItemGroup>
     <EmbeddedResource Include="Pages/spike.html" />
   </ItemGroup>
