@@ -253,11 +253,12 @@ tokens.
   "550". One callback (Twin B).
 - **Emby:** SHARED user data. Both report played/count 1, with TWO callbacks (Twin B, then Twin A, both
   `TogglePlayed`).
-- **Mapping input:**
-  - Exports are deduplicated per MP title per user action: Emby fans one action out into a callback per copy.
-  - An MP → server application targets one item per user-data key on Emby (applying it to one copy changes them
-    all) and every item on Jellyfin. Intents are keyed accordingly.
-  - Resume stays bound to the exact item/version on both.
+- **Mapping input** (as amended in the plan, A-S8):
+  - Exports are deduplicated per (linked user, EXACT MP target, durable action). The target is a movie, or a show +
+    its exact episode identity, so alias callbacks for the same target collapse while different episodes and play
+    sessions stay separate.
+  - MP → server applications target one item per shared user-data group on Emby and every item on Jellyfin.
+  - Resume goes only to an exact item/version whose user data is isolated (see below: not an Emby multi-copy group).
 
 **Shared user data on Emby covers EVERY field**, through the plugin's own `SaveUserData` path (spike route
 `SharedKey`). A write on Twin A of PlaybackPositionTicks (10 min, then 0), IsFavorite (true, then false) or Rating
