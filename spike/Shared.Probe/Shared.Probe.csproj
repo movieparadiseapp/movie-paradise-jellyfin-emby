@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- Phase S: proves a netstandard2.0 library loads in both hosts and finds the
+       host's own System.Text.Json and SQLite at runtime (compile-time references
+       only; nothing of them is shipped). -->
+  <PropertyGroup>
+    <TargetFramework>netstandard2.0</TargetFramework>
+    <LangVersion>latest</LangVersion>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="System.Text.Json" Version="8.0.5" ExcludeAssets="runtime" PrivateAssets="all" />
+  </ItemGroup>
+</Project>

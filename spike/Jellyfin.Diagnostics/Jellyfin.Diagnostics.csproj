@@ -1,0 +1,24 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <AssemblyName>MovieParadise.Spike.Jellyfin</AssemblyName>
+    <RootNamespace>MovieParadise.Spike.Jellyfin</RootNamespace>
+    <GenerateDocumentationFile>false</GenerateDocumentationFile>
+    <!-- This machine has no ASP.NET Core targeting pack installed; the SDK restores it from NuGet. -->
+    <AllowMissingPrunePackageData>true</AllowMissingPrunePackageData>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Jellyfin.Controller" Version="12.4.0" ExcludeAssets="runtime" />
+    <PackageReference Include="Jellyfin.Model" Version="12.4.0" ExcludeAssets="runtime" />
+  </ItemGroup>
+  <ItemGroup>
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+  </ItemGroup>
+  <ItemGroup>
+    <EmbeddedResource Include="Pages/spike.html" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="../Shared.Probe/Shared.Probe.csproj" />
+  </ItemGroup>
+</Project>
