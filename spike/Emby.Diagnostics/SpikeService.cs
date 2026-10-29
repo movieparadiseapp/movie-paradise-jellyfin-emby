@@ -46,6 +46,19 @@ namespace MovieParadise.Spike.Emby
         public string Ids { get; set; } = string.Empty;
     }
 
+    [Route("/MovieParadiseSpike/SharedKey", "POST")]
+    [Authenticated]
+    public sealed class SharedKeyRequest : IReturn<object>
+    {
+        public long A { get; set; }
+
+        public long B { get; set; }
+
+        public string Field { get; set; } = string.Empty;
+
+        public string Value { get; set; } = string.Empty;
+    }
+
     [Route("/MovieParadiseSpike/TraktUser", "GET")]
     [Authenticated]
     public sealed class TraktUserRequest : IReturn<string> { }
@@ -160,6 +173,29 @@ namespace MovieParadise.Spike.Emby
                 _library.DeleteItem(playlist, new DeleteOptions { DeleteFileLocation = true });
             }
             return new { result.Id, members, others };
+        }
+
+        /// <summary>Writes one field on item A through SaveUserData (the plugin's own path) and reads A and B back:
+        /// does a write on one copy reach the other copy that shares its provider ids?</summary>
+        public object Post(SharedKeyRequest request)
+        {
+            var user = Caller()!;
+            var a = _library.GetItemById(request.A);
+            var b = _library.GetItemById(request.B);
+            var d = _userData.GetUserData(user, a);
+            switch (request.Field)
+            {
+                case "position": d.PlaybackPositionTicks = long.Parse(request.Value); break;
+                case "favorite": d.IsFavorite = bool.Parse(request.Value); break;
+                case "rating": d.Rating = request.Value.Length == 0 ? (double?)null : double.Parse(request.Value, System.Globalization.CultureInfo.InvariantCulture); break;
+            }
+            _userData.SaveUserData(user, a, d, UserDataSaveReason.UpdateUserRating, CancellationToken.None);
+            object Read(BaseItem i)
+            {
+                var u = _userData.GetUserData(user, i);
+                return new { i.InternalId, i.Name, u.PlaybackPositionTicks, u.IsFavorite, u.Rating, u.Played, u.Key };
+            }
+            return new { field = request.Field, value = request.Value, a = Read(a), b = Read(b) };
         }
 
         /// <summary>The Trakt plugin's typed user setting ("trakt") for the caller, as JSON.</summary>

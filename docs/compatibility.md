@@ -258,3 +258,12 @@ tokens.
   - An MP → server application targets one item per user-data key on Emby (applying it to one copy changes them
     all) and every item on Jellyfin. Intents are keyed accordingly.
   - Resume stays bound to the exact item/version on both.
+
+**Shared user data on Emby covers EVERY field**, through the plugin's own `SaveUserData` path (spike route
+`SharedKey`). A write on Twin A of PlaybackPositionTicks (10 min, then 0), IsFavorite (true, then false) or Rating
+(7.5, then null) read back IDENTICALLY on Twin B every time.
+
+**Input:** on Emby there is NO version isolation for items that share provider ids. A resume position written to one
+copy is every copy's position. So resume OUT to a title with more than one copy in a shared-key group is UNSUPPORTED
+(reported); single-copy titles are fine. Any write must treat every copy in the group as affected, including for the
+active-playback check.
