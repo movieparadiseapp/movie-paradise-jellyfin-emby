@@ -96,4 +96,101 @@ All three move to the J smoke.
 
 ## Emby
 
-(pending)
+**Artifacts.**
+- Image: `emby/embyserver@sha256:50284133433841756686a8da2bb3122a7e2944546d74297f12dc700a731e5e26` (tag `4.9.1.90`).
+  Server runtime **.NET 8.0.11**.
+- SDK: `MediaBrowser.Server.Core` 4.9.1.90 (netstandard2.0, `ExcludeAssets="runtime"`).
+- Compile-only extras: System.Text.Json 8.0.5 and System.Memory 4.6.0. System.Memory is pinned because STJ 8 pulls
+  an older one than MediaBrowser.Controller needs.
+- Spike plugin: `spike/Emby.Diagnostics`.
+- `spike/ApiDump`: a MetadataLoadContext tool that prints real members, because Emby's XML docs are incomplete.
+
+**Loading and lifecycle.**
+- **Emby loads only plugin assemblies from `/config/plugins` (flat) and does NOT resolve a plugin's other DLLs
+  there.** With `Shared.Probe.dll` beside the plugin, the entry point failed (`FileNotFoundException`). With the
+  shared source compiled into the plugin assembly, it runs.
+- **Phase C input:** the Emby build compiles the shared engine INTO one DLL (linked sources); only Jellyfin can load
+  the engine as a separate DLL.
+- `IServerEntryPoint.Run` runs at boot. **`Dispose` left no trace on a container restart (SIGTERM)**, so there is no
+  reliable shutdown hook: every journal step must be durable when it happens (already required).
+- Host libraries at runtime: System.Text.Json **8.0**, ServiceStack.Text 6, and SQLite through **Emby.Sqlite +
+  SQLitePCL.pretty 1.2.2 + SQLitePCLRawEx.core**. There is no Microsoft.Data.Sqlite.
+- **Storage decision input:** SQLite is available from the host on BOTH servers, but through DIFFERENT APIs:
+  Microsoft.Data.Sqlite on Jellyfin, SQLitePCL.pretty on Emby. The engine needs one transactional `IStore` with two
+  thin host adapters, and nothing native is shipped. The engine compiles against the STJ 8 surface, because .NET 8
+  is the lowest runtime.
+
+**User context.**
+- ServiceStack-style routes (`[Route]` + `[Authenticated]` request DTOs, a service implementing `IService,
+  IRequiresRequest`) get the caller from `IAuthorizationContext.GetAuthorizationInfo(Request).UserId` (internal
+  long). Admin and a normal user each resolve to themselves; no token is 401.
+- **A normal user CAN list and open a page with `EnableInUserMenu = true`** (200), unlike Jellyfin.
+- **P-8 input:** on Emby each user can link themselves from the user menu; on Jellyfin the admin starts linking.
+
+**Library and identity.**
+- `InternalItemsQuery { IncludeItemTypes = {"Movie","Series","Episode"}, Recursive }`. Items have long internal ids
+  and `ProviderIds` (movies Tmdb/Imdb, series Tmdb/Tvdb/Imdb, episodes their own Tvdb/Tmdb/Imdb).
+- The query also offers `AnyProviderIdEquals` / `AnySeriesProviderIdEquals` for mapping by external id.
+- Multi-episode file `S01E02-E03`: one item, `IndexNumberEnd 3`, the first episode's ids only. Unsupported, as on
+  Jellyfin.
+- **Versions:** `Dune (2021) - 1080p.mkv` / `- 720p.mkv` became TWO Movie items here, without provider ids (the
+  folder's NFO name matched neither file and nothing grouped them).
+- **Mapping input:** on Emby several items can share one external id. The mapper keeps a one-to-many map and never
+  assumes uniqueness.
+
+**Event ordering for one real completed play:** the same as Jellyfin.
+1. `UserDataSaved PlaybackStart`, with PlayCount already 1, then `PlaybackStart`.
+2. Progress events. The server's own ticks have `IsAutomated = true`; `EventName` says Pause/TimeUpdate.
+3. `UserDataSaved PlaybackFinished`, then `PlaybackStopped` with `PlayedToCompletion = true`.
+
+- The same short-item behavior (played at once under the minimum resume duration).
+- `UserItemData` has `RatingLastModified` and `PlaystateLastModified`, but plugin saves did not move them, so they
+  cannot date plugin-originated changes.
+
+**Manual actions:**
+- played / unplayed: `TogglePlayed`;
+- favorite: `UpdateUserRating`;
+- a client `POST /Users/{id}/Items/{id}/UserData {"Rating": 8.5}` was saved with reason **`Import`** and did NOT set
+  Rating;
+- the Likes endpoint answered 200 and saved nothing (Emby 4.9 user data has no Likes).
+- **Inputs:**
+  - `Import` on Emby also covers client user-data edits, so the plan's "Import is non-exportable" rule is safe but
+    also blocks those edits.
+  - **No standard Emby client path sets a numeric rating, so MP ratings written to Emby may not be visible to users.**
+    The ratings-OUT value on Emby needs a UI check (owner item).
+
+**Saves without side effects.** `SaveUserData` setting Rating, IsFavorite or PlaybackPositionTicks left Played,
+PlayCount and LastPlayedDate unchanged.
+
+**Playlists.** `CreatePlaylist { IsPublic = false, User }` is invisible to the other user. A Series expands into its
+episodes; a duplicate episode was skipped (unlike Jellyfin). Members are ordered episodes first, then movies.
+
+**Trakt plugin** (Emby catalog `Trakt` 3.8.11):
+- It has no plugin configuration (a non-generic BasePlugin). Per-user settings live in **typed user settings under
+  the key `trakt`** (`Trakt.Model.TraktUser`: AccessToken, LinkedMbUserId, PostWatchedHistory,
+  SyncManualPlaystateChanges, SkipUnwatchedImportFromTrakt, SyncCollection, ...).
+- Our plugin reads them with `IUserManager.GetTypedUserSetting(internalId, "trakt")`. Before a link, defaults come
+  back with no AccessToken.
+- **P-6 input:** "Trakt reports for this user" = AccessToken present AND (PostWatchedHistory OR
+  SyncManualPlaystateChanges).
+
+## Conclusions for the plan (inputs to Phase B/C)
+1. **Engine packaging:** the engine source is compiled INTO each host DLL (linked sources), which Emby requires.
+   Jellyfin could load a separate DLL, but one shape for both is simpler. Shipped files: one DLL per host.
+2. **Storage:** a transactional `IStore` over the host's own SQLite, with a Jellyfin adapter (Microsoft.Data.Sqlite)
+   and an Emby adapter (SQLitePCL.pretty / Emby.Sqlite). Nothing native ships.
+3. **Target surface:** netstandard2.0 compiled against System.Text.Json 8 (Emby .NET 8, Jellyfin .NET 10).
+4. **Linking (P-8):** Emby self-link from the user menu; Jellyfin admin-initiated.
+5. **Episode identity (B3/B4):** both hosts expose the episode's own Tvdb/Tmdb/Imdb ids. A multi-episode file
+   carries only its first episode's ids, so it is reported as unsupported.
+6. **Completion detection:** the `PlaybackStopped` event with `PlayedToCompletion` (or the server's
+   `PlaybackFinished` save) per `PlaySessionId`. The `PlaybackStart` save already increments PlayCount, so
+   PlayCount is never evidence of a completed watch.
+7. **Field changes:** compare fields, never trust the save reason alone (favorite and likes share
+   `UpdateUserRating`; Emby client edits arrive as `Import`).
+8. **Ratings:** Jellyfin couples Likes and Rating (a thumbs-up writes 10), so Likes-driven changes are not exported.
+   Emby has no client rating path, so the value of ratings OUT on Emby is an owner question.
+9. **Versions:** one item with several sources on Jellyfin; possibly several items on Emby. The mapper is
+   one-to-many.
+10. **Trakt (P-6):** readable on both, with the per-host definitions above.
+11. **Short media:** smokes use media longer than 300 s, or lower `MinResumeDurationSeconds`.

@@ -1,0 +1,23 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>netstandard2.0</TargetFramework>
+    <LangVersion>latest</LangVersion>
+    <Nullable>enable</Nullable>
+    <AssemblyName>MovieParadise.Spike.Emby</AssemblyName>
+    <RootNamespace>MovieParadise.Spike.Emby</RootNamespace>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="MediaBrowser.Server.Core" Version="4.9.1.90" ExcludeAssets="runtime" />
+    <!-- Compile-only: the spike checks that the host provides it at runtime. -->
+    <PackageReference Include="System.Text.Json" Version="8.0.5" ExcludeAssets="runtime" PrivateAssets="all" />
+    <PackageReference Include="System.Memory" Version="4.6.0" ExcludeAssets="runtime" PrivateAssets="all" />
+  </ItemGroup>
+  <ItemGroup>
+    <EmbeddedResource Include="Pages/spike.html" />
+  </ItemGroup>
+  <!-- Emby loads only plugin assemblies from /config/plugins and does not resolve a plugin's
+       other DLLs there, so the shared code is compiled into this one assembly. -->
+  <ItemGroup>
+    <Compile Include="../Shared.Probe/**/*.cs" Exclude="../Shared.Probe/obj/**;../Shared.Probe/bin/**" />
+  </ItemGroup>
+</Project>
