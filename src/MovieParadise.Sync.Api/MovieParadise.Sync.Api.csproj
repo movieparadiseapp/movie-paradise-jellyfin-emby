@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- The developer API client the plugins use: transport, answer classification, the device grant, the token
+       coordinator and pacing. netstandard2.0; the hosts compile these sources into their own DLL. -->
+  <PropertyGroup>
+    <TargetFramework>netstandard2.0</TargetFramework>
+    <RootNamespace>MovieParadise.Sync.Api</RootNamespace>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="System.Text.Json" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="../MovieParadise.Sync.Core/MovieParadise.Sync.Core.csproj" />
+  </ItemGroup>
+</Project>

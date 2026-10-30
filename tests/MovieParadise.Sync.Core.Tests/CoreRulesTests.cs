@@ -222,6 +222,14 @@ public class CompletionRouterTests
         Assert.Equal(CompletionNext.HoldForReview, CompletionRouter.Next(CompletionRoute.History, review, CompletionOutcome.Pending));
         Assert.Equal(CompletionState.Review, CompletionRouter.After(review, CompletionOutcome.Processed));
     }
+
+    [Fact]
+    public void ADefinitiveRefusalIsHeldForReviewNotRetried()
+    {
+        var s = CompletionRouter.BeginAttempt(CompletionState.NotAttempted);
+        Assert.Equal(CompletionNext.HoldForReview, CompletionRouter.Next(CompletionRoute.Scrobble, s, CompletionOutcome.Refused));
+        Assert.Equal(CompletionState.Review, CompletionRouter.After(s, CompletionOutcome.Refused));
+    }
 }
 
 public class ProvenanceAndUnwatchTests

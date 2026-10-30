@@ -60,6 +60,12 @@ namespace MovieParadise.Sync.Core
         /// <summary>403 premium_required on a scrobble.</summary>
         PremiumRequired,
         /// <summary>
+        /// Refused for good (a 4xx other than the ones above: a malformed request, 403 integration_released, 403
+        /// account_inactive): the same request can never succeed. An earlier attempt may still have landed, so the
+        /// play is held for the person to review.
+        /// </summary>
+        Refused,
+        /// <summary>
         /// The replay protection ended: a scrobble retry answered 422 occurred_at_out_of_range (its 24-hour admission
         /// is gone), or a write retry answered 409 idempotency_key_expired (its 7-day receipt is gone).
         /// </summary>
@@ -107,6 +113,8 @@ namespace MovieParadise.Sync.Core
                             // A downgraded account cannot replay a scrobble (the tier is checked before the replay
                             // lookup): only the feed can say whether it landed.
                             return CompletionNext.Reconcile;
+                        case CompletionOutcome.Refused:
+                            return CompletionNext.HoldForReview;
                         default:
                             return CompletionNext.RetrySameRequest;
                     }
@@ -140,6 +148,8 @@ namespace MovieParadise.Sync.Core
                         case CompletionOutcome.ReplayExpired:
                         case CompletionOutcome.PremiumRequired:
                             return CompletionState.Reconciling;
+                        case CompletionOutcome.Refused:
+                            return CompletionState.Review;
                         default:
                             // Admitted, retryable, lost: still attempted, still the same request.
                             return CompletionState.Attempted;
