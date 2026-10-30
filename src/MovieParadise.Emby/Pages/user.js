@@ -54,6 +54,12 @@ define(['baseView', 'loading', 'emby-button', 'emby-checkbox'], function (BaseVi
 
     View.prototype.render = function (s) {
         var self = this, v = this.view;
+        if (s.StartupFailure) {
+            // The plugin could not start (the server runs on without it): say why, nothing else is usable.
+            v.querySelector('#mpState').textContent = 'Movie Paradise could not start: ' + s.StartupFailure +
+                ' The server runs on without it. Ask the server\'s administrator.';
+            return;
+        }
         var state = s.State.charAt(0).toLowerCase() + s.State.slice(1);
         var head = v.querySelector('#mpState');
         head.textContent = '';

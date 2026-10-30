@@ -58,6 +58,9 @@ namespace MovieParadise.Jellyfin
         {
             public bool ClientConfigured { get; set; }
             public List<UserRow> Users { get; set; } = new List<UserRow>();
+
+            /// <summary>Why the plugin could not start (D2); null while it runs.</summary>
+            public string? StartupFailure { get; set; }
         }
 
         [HttpGet("Status")]
@@ -66,7 +69,10 @@ namespace MovieParadise.Jellyfin
             var runtime = _service.Runtime;
             if (runtime == null)
             {
-                return StatusCode(StatusCodes.Status503ServiceUnavailable);
+                // Not running: a start that failed says why (the page shows it); otherwise it is still starting.
+                return _service.StartupFailure is { } failure
+                    ? new StatusPage { StartupFailure = failure }
+                    : StatusCode(StatusCodes.Status503ServiceUnavailable);
             }
             return new StatusPage
             {

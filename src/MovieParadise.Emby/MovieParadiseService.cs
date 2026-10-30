@@ -96,6 +96,9 @@ namespace MovieParadise.Emby
             public string? VerificationUri { get; set; }
             public DateTimeOffset? CodeExpiresAt { get; set; }
             public string? Failure { get; set; }
+
+            /// <summary>Why the plugin could not start (D2); null while it runs.</summary>
+            public string? StartupFailure { get; set; }
             public string Trakt { get; set; } = "";
             public UserSettings Settings { get; set; } = new UserSettings();
             public DateTimeOffset? LastPassAt { get; set; }
@@ -117,6 +120,9 @@ namespace MovieParadise.Emby
         {
             public bool ClientConfigured { get; set; }
             public List<UserRow> Users { get; set; } = new List<UserRow>();
+
+            /// <summary>Why the plugin could not start (D2); null while it runs.</summary>
+            public string? StartupFailure { get; set; }
         }
 
         // ---- Me ----------------------------------------------------------------------------------------------------------
@@ -126,6 +132,11 @@ namespace MovieParadise.Emby
         public object Get(MeStatus request)
         {
             var id = CallerId();
+            // A start that failed says why (the page shows it); while it is only starting, Runtime() answers so.
+            if (NotStarted() is { } failure)
+            {
+                return new StatusDto { StartupFailure = failure };
+            }
             return Dto(Runtime().Status(id));
         }
 
@@ -158,6 +169,10 @@ namespace MovieParadise.Emby
         public object Get(AdminStatus request)
         {
             RequireAdmin();
+            if (NotStarted() is { } failure)
+            {
+                return new StatusPage { StartupFailure = failure };
+            }
             var runtime = Runtime();
             return new StatusPage
             {
@@ -197,6 +212,9 @@ namespace MovieParadise.Emby
             Runtime().Links.UnlinkAsync(userId, CancellationToken.None).GetAwaiter().GetResult();
             return Dto(Runtime().Status(userId));
         }
+
+        /// <summary>Why the plugin is not running when its start failed; null when it runs or is still starting.</summary>
+        private static string? NotStarted() => EntryPoint.Instance?.Runtime == null ? EntryPoint.StartupFailure : null;
 
         private static SyncRuntime Runtime() =>
             EntryPoint.Instance?.Runtime ?? throw new InvalidOperationException("Movie Paradise is starting. Try again in a moment.");

@@ -7,3 +7,8 @@ smoke/media/
 smoke/out/
 # Server binaries copied from pinned images for compile-time references only; never committed (not ours to redistribute).
 spike/lib/
+# Packages built by tools/package.py (never committed; a release uploads them).
+artifacts/
+# Python bytecode (tools/): never committed; a stray file would trip the release's clean-tree check.
+__pycache__/
+*.pyc

@@ -57,7 +57,38 @@ namespace MovieParadise.Jellyfin
         /// </summary>
         public LinkOptions Options { get; private set; } = new LinkOptions();
 
+        /// <summary>Why the plugin could not start (null: it started, or is starting). Its page shows it (D2).</summary>
+        public string? StartupFailure { get; private set; }
+
         public Task StartAsync(CancellationToken cancellationToken)
+        {
+            // Anything thrown from a hosted service's start stops the WHOLE server (D2: an older plugin over a newer journal
+            // took Jellyfin down). A start that fails is logged and shown on the plugin's page; the server runs on without it.
+            try
+            {
+                Start();
+            }
+            catch (Exception e)
+            {
+                Unsubscribe();
+                // A runtime that got as far as starting is cancelled before it is dropped (r97): a callback already in flight
+                // still holds it, and only a stopped runtime refuses to start a loop for it.
+                try
+                {
+                    Runtime?.StopAsync(TimeSpan.FromSeconds(5)).Wait(TimeSpan.FromSeconds(6));
+                }
+                catch (Exception)
+                {
+                    // Best effort: the start's own failure is what gets reported.
+                }
+                Runtime = null;
+                StartupFailure = e.Message;
+                _log.LogError(e, "Movie Paradise could not start; the server runs on without it");
+            }
+            return Task.CompletedTask;
+        }
+
+        private void Start()
         {
             var plugin = Plugin.Instance ?? throw new InvalidOperationException("the Movie Paradise plugin is not loaded");
             var config = plugin.Configuration;
@@ -76,16 +107,20 @@ namespace MovieParadise.Jellyfin
             _userData.UserDataSaved += OnUserDataSaved;
             _library.ItemAdded += OnItemAdded;
             Runtime.Start();
-            return Task.CompletedTask;
         }
 
-        public async Task StopAsync(CancellationToken cancellationToken)
+        private void Unsubscribe()
         {
             _sessions.PlaybackStart -= OnPlaybackStart;
             _sessions.PlaybackProgress -= OnPlaybackProgress;
             _sessions.PlaybackStopped -= OnPlaybackStopped;
             _userData.UserDataSaved -= OnUserDataSaved;
             _library.ItemAdded -= OnItemAdded;
+        }
+
+        public async Task StopAsync(CancellationToken cancellationToken)
+        {
+            Unsubscribe();
             if (Runtime != null)
             {
                 await Runtime.StopAsync().ConfigureAwait(false);

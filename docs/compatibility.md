@@ -265,7 +265,7 @@ The Emby plugin keeps its journal in its own SQLite file through the server's SQ
 - **To Watch.** `IPlaylistManager.CreatePlaylist` persists the playlist before the plugin can tag it with its owner token (a
   provider id `MovieParadiseOwner` saved with `UpdateItem`), so the creation is journaled as attempted first; contents are
   set by a diff of the playlist's entries (`InternalItemsQuery.ListIds`; entries removed by `ListItemEntryId`).
-- **Pages.** The user page (user menu: each person links themselves) and the admin page run their scripts from
+- **Pages.** The user page (user menu, App Settings, Movie Paradise: each person links themselves; D2 browser check) and the admin page run their scripts from
   `data-controller="__plugin/..."` modules, registered as their own plugin pages.
 
 ## Emby: the E3 smoke (Oct 30, plugin 3f18199 + one tagging change, on Emby 4.9.1.90)
@@ -404,3 +404,31 @@ tokens.
 copy is every copy's position. So resume OUT to a title with more than one copy in a shared-key group is UNSUPPORTED
 (reported); single-copy titles are fine. Any write must treat every copy in the group as affected, including for the
 active-playback check.
+
+## D2: the package smoke (Oct 31, tools/package.py development packages, Jellyfin 12.4 and Emby 4.9.1.90)
+What it proves: the packages' structure, that each server loads them, the local installer, the pages in a real browser and
+the rollback order. NOT production hosting, the production OAuth registration or servers beyond the pinned ones.
+- **Reproducible.** `tools/package.py build` published each host twice from fresh source copies in different folders; every
+  shipped DLL was identical (after `-p:PathMap=<copy>=/_/`: a copy without git metadata otherwise embeds its own path). A
+  separate later run gave the same hashes. Jellyfin's zip holds exactly the six DLLs; Emby ships one DLL.
+- **Jellyfin from its repository.** The development manifest and zip were served INSIDE the Jellyfin container's network
+  namespace (a throwaway Caddy file server joined with `--network container:`, so the loopback address is Jellyfin's own;
+  the host could not reach it), after the J3 manual install was moved aside. Adding the repository listed the plugin
+  (7.0.0.0, targetAbi 12.4.0.0, the zip's MD5), the catalog install wrote `plugins/Movie Paradise_7.0.0.0` with the six
+  DLLs and a generated meta.json (Jellyfin's default for a repository install: `autoUpdate: true`), and after a restart all
+  six assemblies loaded and the plugin was Active. The existing journal (plugins/MovieParadise.Jellyfin) was picked up.
+- **Pages in a browser** (headless Chromium driven over the DevTools protocol, signed in through the servers' own sign-in):
+  the Jellyfin dashboard page rendered the people, their links and switches. On Emby the person's page is reached from the
+  user menu, App Settings, then "Movie Paradise" under their preferences (NOT directly in the user menu: the admin page and
+  the guides said otherwise and were corrected), and it rendered the link state and the notes; the admin page ("Movie
+  Paradise (server)") rendered everyone and the server settings. This closes the E3 "pages in a browser" item.
+- **Rollback drill (Jellyfin):** pause sync for the linked person (its switch), uninstall, restart: the plugin is not loaded
+  (its API answers 404) and the journal is byte-identical with the same row counts. **Emby:** stop, remove the DLL, start:
+  not loaded, journal byte-identical.
+- **Found and fixed: a start that throws stopped the whole Jellyfin server.** Putting the J3-era build back over the
+  journal the new build had migrated (schema 7 > 5) made the plugin's `StartAsync` throw "the plugin's database is at version
+  7, newer than this plugin (5)", and an exception from a hosted service's start ends the Jellyfin host ("Hosting failed to
+  start"). Now the start is caught: logged, `StartupFailure` kept, the status answers 200 with the reason and the page shows
+  "Movie Paradise could not start: ... The server runs on without it." Verified live with the fixed build and a journal set
+  to schema 99: Jellyfin completed its startup and the page showed the reason; with the real journal restored the plugin ran
+  again. Emby already caught start errors but its pages then said "starting" forever: they now show the reason too.

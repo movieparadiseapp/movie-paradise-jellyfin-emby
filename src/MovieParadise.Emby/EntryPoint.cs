@@ -59,8 +59,12 @@ namespace MovieParadise.Emby
         /// <summary>The link settings this process runs with, read once at start (a change applies after a restart).</summary>
         public LinkOptions Options { get; private set; } = new LinkOptions();
 
+        /// <summary>Why the plugin could not start in this process (null: it started, or is starting). The pages show it (D2).</summary>
+        public static string? StartupFailure { get; private set; }
+
         public void Run()
         {
+            StartupFailure = null;
             try
             {
                 var plugin = Plugin.Instance ?? throw new InvalidOperationException("the Movie Paradise plugin is not loaded");
@@ -90,9 +94,29 @@ namespace MovieParadise.Emby
             }
             catch (Exception e)
             {
-                _log.ErrorException("Movie Paradise could not start", e);
+                _sessions.PlaybackStart -= OnPlaybackStart;
+                _sessions.PlaybackProgress -= OnPlaybackProgress;
+                _sessions.PlaybackStopped -= OnPlaybackStopped;
+                _userData.UserDataSaved -= OnUserDataSaved;
+                _library.ItemAdded -= OnItemAdded;
+                // A runtime that got as far as starting is cancelled before it is dropped (r97): a callback already in flight
+                // still holds it, and only a stopped runtime refuses to start a loop for it.
+                try
+                {
+                    Runtime?.StopAsync(TimeSpan.FromSeconds(5)).GetAwaiter().GetResult();
+                }
+                catch (Exception)
+                {
+                    // Best effort: the start's own failure is what gets reported.
+                }
+                Runtime = null;
+                StartupFailure = e.Message;
+                _log.ErrorException("Movie Paradise could not start; the server runs on without it", e);
             }
         }
+
+        /// <summary>Tests: forget a previous start's failure (it is per process).</summary>
+        internal static void ResetStartupFailureForTests() => StartupFailure = null;
 
         public void Dispose()
         {

@@ -76,8 +76,15 @@
       ];
 
       function render(data) {
-        document.getElementById('mpNoClient').style.display = data.clientConfigured ? 'none' : 'block';
         var root = document.getElementById('mpUsers');
+        if (data.startupFailure) {
+          // The plugin could not start (the server runs on without it): say why, nothing else is usable.
+          document.getElementById('mpNoClient').style.display = 'none';
+          root.textContent = 'Movie Paradise could not start: ' + data.startupFailure +
+            ' The server runs on without it. Fix the cause, then restart the server.';
+          return;
+        }
+        document.getElementById('mpNoClient').style.display = data.clientConfigured ? 'none' : 'block';
         root.textContent = '';
         var anyPending = false;
         data.users.forEach(function (u) {

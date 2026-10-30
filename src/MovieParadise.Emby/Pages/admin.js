@@ -54,8 +54,15 @@ define(['baseView', 'loading', 'emby-input', 'emby-button'], function (BaseView,
 
     View.prototype.render = function (data) {
         var self = this, v = this.view;
-        v.querySelector('#mpNoClient').style.display = data.ClientConfigured ? 'none' : 'block';
         var root = v.querySelector('#mpUsers');
+        if (data.StartupFailure) {
+            // The plugin could not start (the server runs on without it): say why, nothing else is usable.
+            v.querySelector('#mpNoClient').style.display = 'none';
+            root.textContent = 'Movie Paradise could not start: ' + data.StartupFailure +
+                ' The server runs on without it. Fix the cause, then restart the server.';
+            return;
+        }
+        v.querySelector('#mpNoClient').style.display = data.ClientConfigured ? 'none' : 'block';
         root.textContent = '';
         var anyPending = false;
         data.Users.forEach(function (u) {
