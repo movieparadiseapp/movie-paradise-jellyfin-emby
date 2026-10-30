@@ -33,7 +33,11 @@ internal sealed class GateHost : IMediaServerHost
         return Task.FromResult(new ServerItemPage(page, next));
     }
 
-    public Task<ServerItemView?> ItemAsync(string userId, string itemId, CancellationToken ct) => throw new NotSupportedException();
+    /// <summary>Items read back one by one (a link flow's read-back); unknown -> NotSupported, a null entry -> gone.</summary>
+    public Dictionary<string, ServerItemView?> Items = new();
+
+    public Task<ServerItemView?> ItemAsync(string userId, string itemId, CancellationToken ct) =>
+        Items.TryGetValue(itemId, out var v) ? Task.FromResult(v) : throw new NotSupportedException();
     public Task<IReadOnlyList<ProviderIds?>> CoveredEpisodeIdsAsync(string itemId, CancellationToken ct) => throw new NotSupportedException();
     /// <summary>Emby-style shared user-data groups (item -> its group); Jellyfin's behavior (each item alone) by default.</summary>
     public Dictionary<string, string[]> Groups = new();

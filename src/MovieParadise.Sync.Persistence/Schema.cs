@@ -364,6 +364,38 @@ ALTER TABLE outbox ADD COLUMN unknown INTEGER NOT NULL DEFAULT 0;
 CREATE INDEX observed_changes ON observed_fields (server_user, field, change_tick);
 CREATE INDEX actions_watch_order ON actions (server_user, account, watch, seq);
 ",
+            // 5: Phase J1b: durable link attempts and release obligations.
+            @"
+CREATE TABLE link_attempts (
+    id              TEXT PRIMARY KEY,
+    server_user     TEXT NOT NULL,
+    phase           TEXT NOT NULL,
+    account         INTEGER,
+    family          INTEGER,
+    access_token    TEXT,
+    access_expires  INTEGER,
+    refresh_token   TEXT,
+    scope           TEXT,
+    username        TEXT,
+    failure         TEXT,
+    created_at      INTEGER NOT NULL,
+    updated_at      INTEGER NOT NULL
+);
+CREATE INDEX link_attempts_by_user ON link_attempts (server_user, phase);
+CREATE TABLE release_obligations (
+    id              TEXT PRIMARY KEY,
+    server_user     TEXT NOT NULL,
+    family          INTEGER,
+    access_token    TEXT,
+    refresh_token   TEXT,
+    reason          TEXT NOT NULL,
+    claim_released  INTEGER NOT NULL DEFAULT 0,
+    attempts        INTEGER NOT NULL DEFAULT 0,
+    next_at         INTEGER NOT NULL,
+    created_at      INTEGER NOT NULL
+);
+CREATE INDEX release_obligations_by_user ON release_obligations (server_user, next_at);
+",
         };
 
         public static int LatestVersion => Migrations.Length;

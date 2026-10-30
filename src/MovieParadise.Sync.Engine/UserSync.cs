@@ -28,6 +28,8 @@ namespace MovieParadise.Sync.Engine
         private readonly string _playerId;
         private readonly Func<SyncSwitches> _switches;
         private readonly Func<ApplySwitches> _applySwitches;
+        private readonly Func<bool> _enabled;
+        private readonly Action _beforePass;
         private readonly Func<DateTimeOffset> _now;
         private readonly Random _jitter = new Random();
         private Parts? _parts;
@@ -45,10 +47,16 @@ namespace MovieParadise.Sync.Engine
             public ServerApplier Applier = null!;
         }
 
+        /// <param name="enabled">The user's sync switch (J1a #1: off = paused), read inside the link gate at each pass.</param>
+        /// <param name="beforePass">Runs inside the link gate, outside any journal transaction, before each pass: the runtime
+        /// takes its settings snapshot there (r60 #2), so the switches never open a transaction of their own mid-pass.</param>
         public UserSync(ISqlDatabase db, string serverUser, PlatformTransport transport, string clientId, string resource, IMediaServerHost host,
-            LinkGate gate, string playerId, Func<SyncSwitches> switches, Func<DateTimeOffset>? now = null, Func<ApplySwitches>? applySwitches = null)
+            LinkGate gate, string playerId, Func<SyncSwitches> switches, Func<DateTimeOffset>? now = null, Func<ApplySwitches>? applySwitches = null,
+            Func<bool>? enabled = null, Action? beforePass = null)
         {
             _applySwitches = applySwitches ?? (() => new ApplySwitches());
+            _enabled = enabled ?? (() => true);
+            _beforePass = beforePass ?? (() => { });
             _db = db;
             _serverUser = serverUser;
             _transport = transport;
@@ -63,6 +71,11 @@ namespace MovieParadise.Sync.Engine
         /// <summary>Whether this user's token may scrobble (Premium), as last read; intake chooses play routes with it.</summary>
         public bool ScrobbleAllowed => _scrobbleAllowed;
 
+        /// <summary>
+        /// A restart's token recovery (J1b #1): a refresh persisted as in flight whose answer was never stored needs a relink.
+        /// </summary>
+        public Task RecoverTokensAsync(CancellationToken ct) => _tokens.RecoverAsync(ct);
+
         /// <summary>Queues a live playback event (from the host's thread).</summary>
         public void Live(PlaybackEvent e) => _parts?.Live.Enqueue(e);
 
@@ -71,6 +84,11 @@ namespace MovieParadise.Sync.Engine
         {
             using (var hold = await _gate.EnterAsync(_serverUser, ct).ConfigureAwait(false))
             {
+                _beforePass();
+                if (!_enabled())
+                {
+                    return null; // paused: no pass until the person turns sync on again (a settings save wakes it)
+                }
                 ConnectionRecord? conn;
                 using (var tx = _db.Begin())
                 {
