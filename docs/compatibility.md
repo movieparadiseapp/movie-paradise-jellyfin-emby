@@ -94,6 +94,54 @@ left Played, PlayCount and LastPlayedDate unchanged.
 
 All three move to the J smoke.
 
+## Jellyfin: the J3 smoke (Oct 30, plugin ab32e03 on Jellyfin 12.4)
+
+The plugin as built (Release, our DLLs only, with a meta.json) in the same pinned container, against a local platform
+build of `platform/plugins-api` (app role on :4300 with the write executor, platform role on :4100, a fresh database at
+migration 718, quotas off), a dev OAuth client from `oauth-apps create` + `oauth-apps media-server ... jellyfin`, and two
+local accounts (one Free, one Premium). Jellyfin reaches the platform at the bridge address (`ApiBase`
+`http://172.17.0.1:4100/`); the resource stays the default `https://developer-api.movieparadise.app` (the platform's
+issuer must be an https identifier; it is not the address requests go to).
+
+**Exercised and passing:**
+- Loading: "Loaded plugin: Movie Paradise 7.0.0.0"; the journal is created in the plugin's data folder; the page API
+  answers (admin-only).
+- P-6 from the real Trakt.xml: the user the Phase S Trakt plugin linked is Blocked, the other Clear.
+- Linking: the device code shown, approved as the account, then /v1/me, the claim (a membership for the account with
+  the server's SystemId and the label) and the publication; the first pass "ok". The baseline: 8 items, 40 field
+  observations, nothing played.
+- Server -> MP: a favorite of a title not in the person's MP library goes to review ("not_in_library": a favorite never
+  tracks a title); a TogglePlayed sends history (the title, absent from the fresh catalog, fetched through B9 first); a
+  favorite toggle then reaches MP (favorite true); an unplayed with the opt-in on goes as watched/remove and MP's watch
+  is removed.
+- MP -> server: a rating set in MP reaches Jellyfin (8). **Own-save gate PASSED:** the save's callback carried its
+  application ids (the rating observation is NonExportable, no pending application left, the pair (8,8)), and no
+  outbound rating action was made.
+- Playback (Premium): start, progress, stop through Jellyfin's session API -> the scrobble route, Processed; two
+  simultaneous plays both Processed (one retried after a 503 from the backend's scrobble capacity); pause and resume go
+  out as live scrobbles; a play begun before a container restart and stopped after it completes (Processed).
+- A playback without a PlaySessionId: Jellyfin makes none either; nothing is journaled, one "unidentified_play" review
+  item.
+- Library access: a user limited to the Shows library is enumerated with shows only; an MP favorite of a movie that user
+  cannot see is never applied (no pair, no pending application, no observation; their data stays unfavorited).
+- The claim: creating a Jellyfin webhook for the account answers 409 integrationConflict while the plugin holds it; the
+  app's ownership read shows the plugin and the server's label. Unlink: Unlinked at once with one pending release; the
+  release removes the membership and revokes the tokens; a webhook can be created afterwards (201).
+
+**Found, by design or to note:**
+- Versions: playing one version of a movie (Dune 1080p) makes Jellyfin mark the other version (720p, a separate item with
+  the same ids) played with reason **TogglePlayed**, the same reason as a person's toggle. The plugin journals it as an
+  explicit played for the same title; in the smoke MP deduplicated it (one watch). Reported to the review as a
+  compatibility note.
+- Access granted back after an application found the item inaccessible: the value arrives with the daily sweep (no event
+  tells the plugin that access changed). Not waited for in the smoke.
+- P-10: `oauth-apps create` refuses a name containing "Movie Paradise" for an unverified app; the production clients are
+  created, verified, then named.
+
+**Not exercised live (covered by the engine's tests, or left):** a restart at each link phase, a relink to another
+account, a parental restriction (library access only), the ItemAdded path with a new media file, which real clients
+omit PlaySessionId (no client apps in the smoke), and the page in the dashboard (its API calls were exercised).
+
 ## Emby
 
 **Artifacts.**
