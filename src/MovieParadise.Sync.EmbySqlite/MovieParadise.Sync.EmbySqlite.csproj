@@ -1,0 +1,19 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- The journal's ISqlDatabase over Emby's own SQLitePCL.pretty 1.2.2 (Phase E1). netstandard2.0; compiled against Emby's
+       managed SQLite assemblies copied from the pinned image into spike/lib (never shipped, never committed). The Emby
+       plugin compiles this source into its single DLL; this project exists for the contract tests. -->
+  <PropertyGroup>
+    <TargetFramework>netstandard2.0</TargetFramework>
+    <RootNamespace>MovieParadise.Sync.EmbySqlite</RootNamespace>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="System.Memory" ExcludeAssets="runtime" PrivateAssets="all" />
+  </ItemGroup>
+  <ItemGroup>
+    <Reference Include="SQLitePCL.pretty"><HintPath>../../spike/lib/emby-4.9.1.90/SQLitePCL.pretty.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="SQLitePCLRawEx.core"><HintPath>../../spike/lib/emby-4.9.1.90/SQLitePCLRawEx.core.dll</HintPath><Private>false</Private></Reference>
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="../MovieParadise.Sync.Persistence/MovieParadise.Sync.Persistence.csproj" />
+  </ItemGroup>
+</Project>

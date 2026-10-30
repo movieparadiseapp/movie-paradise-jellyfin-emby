@@ -11,10 +11,13 @@ internal sealed class JournalFixture : IDisposable
 
     public SqliteJournal Open()
     {
-        var db = new SqliteJournal(Path, busyTimeoutSeconds: 3);
+        var db = OpenUnmigrated();
         Schema.Migrate(db);
         return db;
     }
+
+    /// <summary>The journal file as it is, without migrating it (a journal of an earlier build).</summary>
+    public SqliteJournal OpenUnmigrated() => new SqliteJournal(Path, busyTimeoutSeconds: 3);
 
     public void Dispose()
     {

@@ -1,0 +1,37 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- Phase E gate: the journal contract and a set of engine tests through EmbyJournal on Emby's own SQLite (the managed
+       SQLitePCL.pretty 1.2.2, the provider Emby's server sets at startup (SQLite3Provider_sqlite3 in EmbyServer.dll) and
+       the native libsqlite3 3.49.2, copied from the pinned image into spike/lib, never committed). Without those files this project does not build: the gate fails, it is never skipped. -->
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <IsPackable>false</IsPackable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <EmbyLib>$(MSBuildThisFileDirectory)../../spike/lib/emby-4.9.1.90/</EmbyLib>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Microsoft.NET.Test.Sdk" />
+    <PackageReference Include="xunit" />
+    <PackageReference Include="xunit.runner.visualstudio" PrivateAssets="all" />
+  </ItemGroup>
+  <ItemGroup>
+    <Reference Include="SQLitePCL.pretty"><HintPath>$(EmbyLib)SQLitePCL.pretty.dll</HintPath><Private>true</Private></Reference>
+    <Reference Include="SQLitePCLRawEx.core"><HintPath>$(EmbyLib)SQLitePCLRawEx.core.dll</HintPath><Private>true</Private></Reference>
+    <None Include="$(EmbyLib)EmbyServer.dll" Link="EmbyServer.dll" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="$(EmbyLib)libsqlite3.so.3.49.2" Link="libsqlite3.so" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+  <Target Name="RequireEmbyLib" BeforeTargets="Build">
+    <Error Condition="!Exists('$(EmbyLib)SQLitePCL.pretty.dll') Or !Exists('$(EmbyLib)SQLitePCLRawEx.core.dll') Or !Exists('$(EmbyLib)EmbyServer.dll') Or !Exists('$(EmbyLib)libsqlite3.so.3.49.2')"
+           Text="The Emby SQLite gate needs Emby's SQLite files in spike/lib/emby-4.9.1.90 (copied from the pinned image)." />
+  </Target>
+  <ItemGroup>
+    <Compile Include="../MovieParadise.Sync.Persistence.Tests/JournalTests.cs" Link="Linked/JournalTests.cs" />
+    <Compile Include="../MovieParadise.Sync.Engine.Tests/IntakeTests.cs" Link="Linked/IntakeTests.cs" />
+    <Compile Include="../MovieParadise.Sync.Engine.Tests/OutboundTests.cs" Link="Linked/OutboundTests.cs" />
+    <Compile Include="../MovieParadise.Sync.Engine.Tests/J1aTests.cs" Link="Linked/J1aTests.cs" />
+    <Compile Include="../Shared/FakeHandler.cs" Link="Shared/FakeHandler.cs" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="../../src/MovieParadise.Sync.EmbySqlite/MovieParadise.Sync.EmbySqlite.csproj" />
+    <ProjectReference Include="../../src/MovieParadise.Sync.Engine/MovieParadise.Sync.Engine.csproj" />
+  </ItemGroup>
+</Project>

@@ -222,6 +222,26 @@ episodes; a duplicate episode was skipped (unlike Jellyfin). Members are ordered
 - **P-6 input:** "Trakt reports for this user" = AccessToken present AND (PostWatchedHistory OR
   SyncManualPlaystateChanges).
 
+## Emby: the journal on Emby's SQLite (E1, Oct 30)
+The Emby plugin keeps its journal in its own SQLite file through the server's SQLitePCL.pretty 1.2.2
+(`src/MovieParadise.Sync.EmbySqlite`, compiled into the plugin). Found while building the gate
+(`tests/MovieParadise.Emby.Tests`, run on the pinned image's own managed and native files):
+- **The provider is the server's.** SQLitePCLRawEx.core has no bundled provider: EmbyServer.dll sets
+  `SQLitePCLEx.SQLite3Provider_sqlite3` (imports `sqlite3`) at startup, before plugins run. The plugin uses it as set;
+  the gate sets the same class from the image's EmbyServer.dll beside the image's libsqlite3 3.49.2.
+- **An empty string binds as NULL.** Every text bind of the wrapper (string and char span) turns `""` into NULL, so a
+  NOT NULL column refused our first insert. The adapter writes an empty string as an empty BLOB cast to TEXT
+  (`CAST($n AS TEXT)`), which is exactly `''` (typeof text, equal to `''`).
+- **Text is a C string.** A NUL inside a string cuts the value short on both write and read. The adapter refuses such a
+  string (ArgumentException) instead of storing a shortened one. The engine's own strings are ids, JSON (STJ escapes
+  NUL) and fixed words; the one outside string stored raw is a client's play session id, so a client sending a NUL in it
+  loses that one event (the host's handlers catch it), never a shortened id.
+- **Errors carry only codes.** SQLitePCL.pretty's exception has no message; the adapter rethrows it as
+  `EmbyJournalException` with the code, the extended code and the statement text (values are bound, never in it).
+- Gate: the journal contract (JournalTests) and the Intake, Outbound and J1a engine suites run through the Emby journal:
+  89 tests, all passing (one asserts the native library really is the image's 3.49.2), besides the same suites on
+  Microsoft.Data.Sqlite.
+
 ## Conclusions for the plan (inputs to Phase B/C)
 1. **Engine packaging:** the engine source is compiled INTO each host DLL (linked sources), which Emby requires.
    Jellyfin could load a separate DLL, but one shape for both is simpler. Shipped files: one DLL per host.
