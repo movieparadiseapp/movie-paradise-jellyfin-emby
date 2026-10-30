@@ -27,6 +27,7 @@ namespace MovieParadise.Sync.Engine
         private readonly LinkGate _gate;
         private readonly string _playerId;
         private readonly Func<SyncSwitches> _switches;
+        private readonly Func<ApplySwitches> _applySwitches;
         private readonly Func<DateTimeOffset> _now;
         private readonly Random _jitter = new Random();
         private Parts? _parts;
@@ -41,11 +42,13 @@ namespace MovieParadise.Sync.Engine
             public OutboundPlanner Planner = null!;
             public OutboxRunner Runner = null!;
             public LiveScrobbler Live = null!;
+            public ServerApplier Applier = null!;
         }
 
         public UserSync(ISqlDatabase db, string serverUser, PlatformTransport transport, string clientId, string resource, IMediaServerHost host,
-            LinkGate gate, string playerId, Func<SyncSwitches> switches, Func<DateTimeOffset>? now = null)
+            LinkGate gate, string playerId, Func<SyncSwitches> switches, Func<DateTimeOffset>? now = null, Func<ApplySwitches>? applySwitches = null)
         {
+            _applySwitches = applySwitches ?? (() => new ApplySwitches());
             _db = db;
             _serverUser = serverUser;
             _transport = transport;
@@ -95,6 +98,8 @@ namespace MovieParadise.Sync.Engine
                         usable = Replica.Generations(tx, new Scope(_serverUser, conn.Account)).Current != 0;
                         tx.Commit();
                     }
+                    // Interrupted server applications are resolved before EITHER direction decides anything (r48).
+                    await parts.Applier.RecoverAsync(hold, ct).ConfigureAwait(false);
                     if (usable)
                     {
                         // Outbound reconciliation reads the replica: only once a complete one exists.
@@ -107,6 +112,12 @@ namespace MovieParadise.Sync.Engine
                         if (due != null)
                         {
                             next = Min(next, due.Value);
+                        }
+                        // Movie Paradise -> server (C4b), from the replica's complete title states.
+                        var applied = await parts.Applier.ApplyAsync(hold, link, ct).ConfigureAwait(false);
+                        if (applied != null)
+                        {
+                            next = Min(next, applied.Value);
                         }
                     }
                     await parts.Live.DrainAsync(hold, ct).ConfigureAwait(false);
@@ -154,6 +165,7 @@ namespace MovieParadise.Sync.Engine
                 Planner = new OutboundPlanner(_db, scope, resolver, _host, _playerId, _switches, _now),
                 Runner = new OutboxRunner(_db, scope, sender, pacer, _host, _now),
                 Live = new LiveScrobbler(_db, scope, sender, resolver, pacer, _host, _playerId, _now),
+                Applier = new ServerApplier(_db, scope, _host, sender, resolver, pacer, _applySwitches, _now),
             };
             _capabilitiesAt = DateTimeOffset.MinValue;
             return _parts;

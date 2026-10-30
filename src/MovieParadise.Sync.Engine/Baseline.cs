@@ -17,7 +17,7 @@ namespace MovieParadise.Sync.Engine
     /// </summary>
     public static class BaselinePass
     {
-        private static readonly IReadOnlyCollection<ServerItemKind> Kinds = new[] { ServerItemKind.Movie, ServerItemKind.Episode, ServerItemKind.Series };
+        internal static readonly IReadOnlyCollection<ServerItemKind> Kinds = new[] { ServerItemKind.Movie, ServerItemKind.Episode, ServerItemKind.Series };
 
         public static async Task RunAsync(IMediaServerHost host, ISqlDatabase db, string serverUser, Func<DateTimeOffset> now, CancellationToken ct)
         {
@@ -31,21 +31,7 @@ namespace MovieParadise.Sync.Engine
                     {
                         var at = now();
                         ServerItems.Put(tx, Intake.Record(item), at);
-                        var d = item.UserData;
-                        if (d == null)
-                        {
-                            continue;
-                        }
-                        if (d.Played)
-                        {
-                            ItemClassification.RecordIfAbsent(tx, serverUser, item.ItemId, PlayedProvenance.Baseline, at);
-                        }
-                        ObservedFields.PutIfAbsent(tx, serverUser, item.ItemId, "played", d.Played ? "1" : "0", PlayedProvenance.Baseline, at);
-                        ObservedFields.PutIfAbsent(tx, serverUser, item.ItemId, "favorite", d.IsFavorite ? "1" : "0", PlayedProvenance.Baseline, at);
-                        ObservedFields.PutIfAbsent(tx, serverUser, item.ItemId, "rating", d.Rating?.ToString("R", CultureInfo.InvariantCulture), PlayedProvenance.Baseline, at);
-                        ObservedFields.PutIfAbsent(tx, serverUser, item.ItemId, "likes", d.Likes == null ? null : d.Likes.Value ? "1" : "0", PlayedProvenance.Baseline, at);
-                        ObservedFields.PutIfAbsent(tx, serverUser, item.ItemId, "last_played",
-                            d.LastPlayedDate?.ToUniversalTime().ToString("o", CultureInfo.InvariantCulture), PlayedProvenance.Baseline, at);
+                        Observe(tx, serverUser, item, at);
                     }
                     if (page.Next == null)
                     {
@@ -56,6 +42,29 @@ namespace MovieParadise.Sync.Engine
                 token = page.Next;
             }
             while (token != null);
+        }
+
+        /// <summary>
+        /// Observes an item's fields as they are, classified Baseline (never sent automatically): at the link, and for an item
+        /// the daily discovery finds that no event reported (r49). Observations already made win.
+        /// </summary>
+        internal static void Observe(ISqlTransaction tx, string serverUser, ServerItemView item, DateTimeOffset at)
+        {
+            var d = item.UserData;
+            if (d == null)
+            {
+                return;
+            }
+            if (d.Played)
+            {
+                ItemClassification.RecordIfAbsent(tx, serverUser, item.ItemId, PlayedProvenance.Baseline, at);
+            }
+            ObservedFields.PutIfAbsent(tx, serverUser, item.ItemId, "played", d.Played ? "1" : "0", PlayedProvenance.Baseline, at);
+            ObservedFields.PutIfAbsent(tx, serverUser, item.ItemId, "favorite", d.IsFavorite ? "1" : "0", PlayedProvenance.Baseline, at);
+            ObservedFields.PutIfAbsent(tx, serverUser, item.ItemId, "rating", d.Rating?.ToString("R", CultureInfo.InvariantCulture), PlayedProvenance.Baseline, at);
+            ObservedFields.PutIfAbsent(tx, serverUser, item.ItemId, "likes", d.Likes == null ? null : d.Likes.Value ? "1" : "0", PlayedProvenance.Baseline, at);
+            ObservedFields.PutIfAbsent(tx, serverUser, item.ItemId, "last_played",
+                d.LastPlayedDate?.ToUniversalTime().ToString("o", CultureInfo.InvariantCulture), PlayedProvenance.Baseline, at);
         }
 
         /// <summary>

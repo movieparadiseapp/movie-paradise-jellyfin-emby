@@ -10,7 +10,7 @@ internal sealed class MsSqliteDatabase : ISqlDatabase
 
     public MsSqliteDatabase(string path)
     {
-        _cs = new SqliteConnectionStringBuilder { DataSource = path, Pooling = false }.ToString();
+        _cs = new SqliteConnectionStringBuilder { DataSource = path, Pooling = false, DefaultTimeout = 3 }.ToString(); // a nested write transaction fails fast
     }
 
     public ISqlTransaction Begin() => new Tx(_cs);

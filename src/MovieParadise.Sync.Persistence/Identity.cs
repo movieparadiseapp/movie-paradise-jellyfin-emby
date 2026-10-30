@@ -218,6 +218,14 @@ namespace MovieParadise.Sync.Persistence
                 r.ItemId, r.Kind, Id(r.Ids.Tmdb), Id(r.Ids.Tvdb), r.Ids.Imdb, r.SeriesItemId, Id(r.SeriesIds.Tmdb), Id(r.SeriesIds.Tvdb), r.SeriesIds.Imdb,
                 (long?)r.Season, (long?)r.Number, (long?)r.NumberEnd, Time.ToMs(seen));
 
+        /// <summary>Records an item and says whether the engine had never seen it (a new copy: its titles are applied again).</summary>
+        public static bool PutIsNew(ISqlTransaction tx, ServerItemRecord r, DateTimeOffset seen)
+        {
+            var isNew = Get(tx, r.ItemId) == null;
+            Put(tx, r, seen);
+            return isNew;
+        }
+
         public static ServerItemRecord? Get(ISqlTransaction tx, string itemId)
         {
             var rows = tx.Query(Select + " WHERE item_id = $1", itemId);
@@ -284,6 +292,13 @@ namespace MovieParadise.Sync.Persistence
     /// </summary>
     public static class ObservedFields
     {
+        /// <summary>When the field's current value was observed (null: never observed).</summary>
+        public static DateTimeOffset? ObservedAt(ISqlTransaction tx, string serverUser, string itemId, string field)
+        {
+            var rows = tx.Query("SELECT observed_at FROM observed_fields WHERE server_user = $1 AND item_id = $2 AND field = $3", serverUser, itemId, field);
+            return rows.Count == 0 ? (DateTimeOffset?)null : Time.FromMs(rows[0].Long(0)!.Value);
+        }
+
         /// <summary>The last observed value (and whether there is one: a first sighting is not a change).</summary>
         public static (bool Seen, string? Value, PlayedProvenance? Provenance) Get(ISqlTransaction tx, string serverUser, string itemId, string field)
         {
@@ -296,14 +311,26 @@ namespace MovieParadise.Sync.Persistence
 
         /// <summary>Records a value only for a field never observed before (the link-time baseline pass): later observations win.</summary>
         public static bool PutIfAbsent(ISqlTransaction tx, string serverUser, string itemId, string field, string? value, PlayedProvenance provenance, DateTimeOffset at) =>
-            tx.Execute(@"INSERT INTO observed_fields (server_user, item_id, field, value, provenance, observed_at) VALUES ($1, $2, $3, $4, $5, $6)
-                ON CONFLICT (server_user, item_id, field) DO NOTHING", serverUser, itemId, field, value, provenance.ToString(), Time.ToMs(at)) == 1;
+            tx.Execute(@"INSERT INTO observed_fields (server_user, item_id, field, value, provenance, observed_at, tick) VALUES ($1, $2, $3, $4, $5, $6, $7)
+                ON CONFLICT (server_user, item_id, field) DO NOTHING", serverUser, itemId, field, value, provenance.ToString(), Time.ToMs(at), Ticks.Next(tx)) == 1;
 
-        public static void Put(ISqlTransaction tx, string serverUser, string itemId, string field, string? value, PlayedProvenance provenance, DateTimeOffset at) =>
-            tx.Execute(@"INSERT INTO observed_fields (server_user, item_id, field, value, provenance, observed_at) VALUES ($1, $2, $3, $4, $5, $6)
+        /// <summary>Records the field's latest observation; returns its journal tick (the observation's identity).</summary>
+        public static long Put(ISqlTransaction tx, string serverUser, string itemId, string field, string? value, PlayedProvenance provenance, DateTimeOffset at)
+        {
+            var tick = Ticks.Next(tx);
+            tx.Execute(@"INSERT INTO observed_fields (server_user, item_id, field, value, provenance, observed_at, tick) VALUES ($1, $2, $3, $4, $5, $6, $7)
                 ON CONFLICT (server_user, item_id, field) DO UPDATE SET value = excluded.value, provenance = excluded.provenance,
-                    observed_at = excluded.observed_at",
-                serverUser, itemId, field, value, provenance.ToString(), Time.ToMs(at));
+                    observed_at = excluded.observed_at, tick = excluded.tick",
+                serverUser, itemId, field, value, provenance.ToString(), Time.ToMs(at), tick);
+            return tick;
+        }
+
+        /// <summary>The journal tick of the field's last observation (0: never observed).</summary>
+        public static long TickOf(ISqlTransaction tx, string serverUser, string itemId, string field)
+        {
+            var rows = tx.Query("SELECT tick FROM observed_fields WHERE server_user = $1 AND item_id = $2 AND field = $3", serverUser, itemId, field);
+            return rows.Count == 0 ? 0 : rows[0].Long(0)!.Value;
+        }
     }
 
     /// <summary>

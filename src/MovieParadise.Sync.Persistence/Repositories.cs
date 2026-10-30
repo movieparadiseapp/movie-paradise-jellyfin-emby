@@ -131,8 +131,9 @@ namespace MovieParadise.Sync.Persistence
             if (changed)
             {
                 var old = prev!.Account;
+                // The old account's pending applications were resolved by the link flow before this (C4b v3, section 5).
                 foreach (var table in new[] { "feed_state", "feed_pages", "title_state", "title_ids", "field_acks", "field_snapshots", "index_traversal",
-                    "index_traversal_episodes", "pending_applications", "field_baselines", "mappings" })
+                    "index_traversal_episodes", "apply_dirty", "apply_sweep", "target_exports", "pending_applications", "field_baselines", "item_keys", "mappings" })
                 {
                     tx.Execute("DELETE FROM " + table + " WHERE server_user = $1 AND account = $2", serverUser, old);
                 }
@@ -191,6 +192,18 @@ namespace MovieParadise.Sync.Persistence
         /// <summary>The observation is a watch (a played mark, or a stop the API counts as a watch).</summary>
         public bool Watch { get; set; }
 
+        /// <summary>The server item key ("item:&lt;id&gt;" / "group:&lt;id&gt;") whose reconciliation pair this action reads and moves (C4b v4).</summary>
+        public string? BaselineKey { get; set; }
+
+        /// <summary>
+        /// The journal tick of the exact observation this action was made from (observed_fields.tick; 0 when none): the
+        /// action is current only while that same observation is still the item's latest (C4b v6: identity, not value).
+        /// </summary>
+        public long ObsTick { get; set; }
+
+        /// <summary>The proposal lost a reconciliation (MP won): never planned or requeued again.</summary>
+        public bool Lost { get; set; }
+
         public DateTimeOffset CreatedAt { get; set; }
 
         public string Id { get; set; } = "";
@@ -227,14 +240,22 @@ namespace MovieParadise.Sync.Persistence
         public const string Retired = "retired";
 
         public static string Record(ISqlTransaction tx, Scope s, string kind, string itemId, DateTimeOffset observedAt, string payload,
-            PlayedProvenance provenance, DateTimeOffset now, string? playId = null, bool watch = false)
+            PlayedProvenance provenance, DateTimeOffset now, string? playId = null, bool watch = false, long obsTick = 0)
         {
             var id = Guid.NewGuid().ToString("N");
-            tx.Execute(@"INSERT INTO actions (id, server_user, account, kind, item_id, observed_at, payload, provenance, state, created_at, updated_at, play_id, watch)
-                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $10, $11, $12)",
-                id, s.ServerUser, s.Account, kind, itemId, Time.ToMs(observedAt), payload, provenance.ToString(), Pending, Time.ToMs(now), playId, watch ? 1L : 0L);
+            tx.Execute(@"INSERT INTO actions (id, server_user, account, kind, item_id, observed_at, payload, provenance, state, created_at, updated_at, play_id, watch, obs_tick)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $10, $11, $12, $13)",
+                id, s.ServerUser, s.Account, kind, itemId, Time.ToMs(observedAt), payload, provenance.ToString(), Pending, Time.ToMs(now), playId, watch ? 1L : 0L, obsTick);
             return id;
         }
+
+        /// <summary>
+        /// Marks every unsettled action of this field on this item as having LOST a reconciliation (MP won: C4b v6). A lost
+        /// proposal keeps its frozen body and its settlement, but it is never planned or requeued again.
+        /// </summary>
+        public static int MarkLost(ISqlTransaction tx, Scope s, string itemId, string kind) =>
+            tx.Execute(@"UPDATE actions SET lost = 1 WHERE server_user = $1 AND account = $2 AND item_id = $3 AND kind = $4 AND state IN ($5, $6, $7)",
+                s.ServerUser, s.Account, itemId, kind, Pending, Mapped, Frozen);
 
         /// <summary>A play's open completion actions, all of them, in recording order (r38: never a partial set of a file).</summary>
         public static IReadOnlyList<ActionRecord> OpenForPlay(ISqlTransaction tx, Scope s, string playId)
@@ -323,10 +344,11 @@ namespace MovieParadise.Sync.Persistence
 
         /// <summary>Maps a pending action (or remaps a mapped one) to its exact target under a mapping generation.</summary>
         public static bool Map(ISqlTransaction tx, Scope s, string id, string mpRef, string? episodeRef, long mappingGeneration, DateTimeOffset now,
-            string? targetKey = null) =>
-            tx.Execute(@"UPDATE actions SET state = $4, mp_ref = $5, episode_ref = $6, mapping_gen = $7, updated_at = $8, target_key = $10
+            string? targetKey = null, string? baselineKey = null) =>
+            tx.Execute(@"UPDATE actions SET state = $4, mp_ref = $5, episode_ref = $6, mapping_gen = $7, updated_at = $8, target_key = $10, baseline_key = $11
                 WHERE id = $1 AND server_user = $2 AND account = $3 AND state IN ($9, $4)",
-                id, s.ServerUser, s.Account, Mapped, mpRef, episodeRef, mappingGeneration, Time.ToMs(now), Pending, targetKey ?? mpRef + (episodeRef == null ? "" : "/" + episodeRef)) == 1;
+                id, s.ServerUser, s.Account, Mapped, mpRef, episodeRef, mappingGeneration, Time.ToMs(now), Pending,
+                targetKey ?? mpRef + (episodeRef == null ? "" : "/" + episodeRef), baselineKey) == 1;
 
         /// <summary>Ends an action without a request (not exportable, a refused mapping, superseded).</summary>
         public static bool Finish(ISqlTransaction tx, Scope s, string id, string state, DateTimeOffset now) =>
@@ -412,14 +434,15 @@ namespace MovieParadise.Sync.Persistence
             return new RequestItemsSummary(total, open, accepted, total - open - accepted);
         }
 
-        private const string Select = "SELECT id, kind, item_id, observed_at, payload, provenance, state, mp_ref, episode_ref, mapping_gen, play_id, created_at, target_key, watch FROM actions";
+        private const string Select = "SELECT id, kind, item_id, observed_at, payload, provenance, state, mp_ref, episode_ref, mapping_gen, play_id, created_at, target_key, watch, baseline_key, obs_tick, lost FROM actions";
 
         private static ActionRecord Read(SqlRow r) => new ActionRecord
         {
             Id = r.Text(0)!, Kind = r.Text(1)!, ItemId = r.Text(2)!, ObservedAt = Time.FromMs(r.Long(3)!.Value), Payload = r.Text(4)!,
             Provenance = (PlayedProvenance)Enum.Parse(typeof(PlayedProvenance), r.Text(5)!), State = r.Text(6)!,
             MpRef = r.Text(7), EpisodeRef = r.Text(8), MappingGeneration = r.Long(9), PlayId = r.Text(10),
-            CreatedAt = Time.FromMs(r.Long(11)!.Value), TargetKey = r.Text(12), Watch = r.Long(13) == 1,
+            CreatedAt = Time.FromMs(r.Long(11)!.Value), TargetKey = r.Text(12), Watch = r.Long(13) == 1, BaselineKey = r.Text(14),
+            ObsTick = r.Long(15)!.Value, Lost = r.Long(16) == 1,
         };
     }
 
@@ -705,21 +728,83 @@ namespace MovieParadise.Sync.Persistence
 
     public static class Baselines
     {
-        public static FieldBaseline<T> Get<T>(ISqlTransaction tx, Scope s, string itemKey, string field)
+        /// <summary>
+        /// The reconciled pair of an item key and field. With <paramref name="targetKey"/>, a pair reconciled against ANOTHER
+        /// target (the item's identity changed since, r50) is unknown: a pair answers only for its own target.
+        /// </summary>
+        public static FieldBaseline<T> Get<T>(ISqlTransaction tx, Scope s, string itemKey, string field, string? targetKey = null)
         {
-            var rows = tx.Query(@"SELECT mp_value, server_value FROM field_baselines
+            var rows = tx.Query(@"SELECT mp_value, server_value, target_key FROM field_baselines
                 WHERE server_user = $1 AND account = $2 AND item_key = $3 AND field = $4", s.ServerUser, s.Account, itemKey, field);
-            return rows.Count == 0 ? default : new FieldBaseline<T>(Decode<T>(rows[0].Text(0)), Decode<T>(rows[0].Text(1)));
+            if (rows.Count == 0 || (targetKey != null && rows[0].Text(2) != null && rows[0].Text(2) != targetKey))
+            {
+                return default;
+            }
+            return new FieldBaseline<T>(Decode<T>(rows[0].Text(0)), Decode<T>(rows[0].Text(1)));
         }
 
-        /// <summary>Writes the reconciled baseline; the field's first-comparison snapshot is no longer needed.</summary>
-        public static void Put<T>(ISqlTransaction tx, Scope s, string itemKey, string field, FieldBaseline<T> b)
+        /// <summary>
+        /// Carries the pairs of <paramref name="fromKey"/> reconciled against <paramref name="targetKey"/> to
+        /// <paramref name="toKey"/> (an item whose user-data group changed, r50), as they are (values, tick, target): a pair of
+        /// the target replaces one of another target; between two of the same target the newer wins.
+        /// </summary>
+        public static void Inherit(ISqlTransaction tx, Scope s, string fromKey, string toKey, string targetKey) =>
+            tx.Execute(@"INSERT INTO field_baselines (server_user, account, item_key, field, mp_value, server_value, tick, target_key)
+                SELECT server_user, account, $4, field, mp_value, server_value, tick, target_key FROM field_baselines
+                WHERE server_user = $1 AND account = $2 AND item_key = $3 AND (target_key = $5 OR target_key IS NULL)
+                ON CONFLICT (server_user, account, item_key, field) DO UPDATE SET mp_value = excluded.mp_value, server_value = excluded.server_value,
+                    tick = excluded.tick, target_key = excluded.target_key
+                WHERE excluded.tick > field_baselines.tick OR field_baselines.target_key IS NOT excluded.target_key",
+                s.ServerUser, s.Account, fromKey, toKey, targetKey);
+
+        /// <summary>
+        /// Writes the reconciled pair of a server item (Emby: its user-data group) and field: the ONE reconciliation history
+        /// both halves of the sync read (C4b v4). The field's first-comparison snapshot is no longer needed. Returns the
+        /// tick it was written at.
+        /// </summary>
+        public static long Put<T>(ISqlTransaction tx, Scope s, string itemKey, string field, FieldBaseline<T> b, string? targetKey = null)
         {
+            var tick = Ticks.Next(tx);
             tx.Execute("DELETE FROM field_snapshots WHERE server_user = $1 AND account = $2 AND item_key = $3 AND field = $4",
                 s.ServerUser, s.Account, itemKey, field);
-            tx.Execute(@"INSERT INTO field_baselines (server_user, account, item_key, field, mp_value, server_value) VALUES ($1, $2, $3, $4, $5, $6)
-                ON CONFLICT (server_user, account, item_key, field) DO UPDATE SET mp_value = excluded.mp_value, server_value = excluded.server_value",
-                s.ServerUser, s.Account, itemKey, field, JsonSerializer.Serialize(b.Mp), JsonSerializer.Serialize(b.Server));
+            tx.Execute(@"INSERT INTO field_baselines (server_user, account, item_key, field, mp_value, server_value, tick, target_key) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+                ON CONFLICT (server_user, account, item_key, field) DO UPDATE SET mp_value = excluded.mp_value, server_value = excluded.server_value,
+                    tick = excluded.tick, target_key = COALESCE(excluded.target_key, field_baselines.target_key)",
+                s.ServerUser, s.Account, itemKey, field, JsonSerializer.Serialize(b.Mp), JsonSerializer.Serialize(b.Server), tick, targetKey);
+            return tick;
+        }
+
+        /// <summary>
+        /// The pairs of a field recorded for a title's targets (the title "mp:&lt;id&gt;" and its episodes "mp:&lt;id&gt;/ep:..."):
+        /// (item key, target key, MP side as JSON). They outlive the replica's title, so a deleted title's projections can still be
+        /// verified and cleared (r48).
+        /// </summary>
+        public static IReadOnlyList<(string ItemKey, string TargetKey, string? MpJson, string? ServerJson)> OfTitle(ISqlTransaction tx, Scope s, long mediaId, string field)
+        {
+            var list = new List<(string, string, string?, string?)>();
+            var title = "mp:" + mediaId.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            foreach (var r in tx.Query(@"SELECT item_key, target_key, mp_value, server_value FROM field_baselines WHERE server_user = $1 AND account = $2
+                AND field = $3 AND (target_key = $4 OR target_key LIKE $5) ORDER BY item_key", s.ServerUser, s.Account, field, title, title + "/%"))
+            {
+                list.Add((r.Text(0)!, r.Text(1)!, r.Text(2), r.Text(3)));
+            }
+            return list;
+        }
+
+        /// <summary>
+        /// Writes the pair only if it was not written after <paramref name="sinceTick"/> (r43: an older application's
+        /// finalization never replaces a newer pair). True when written.
+        /// </summary>
+        public static bool PutIfNotNewer<T>(ISqlTransaction tx, Scope s, string itemKey, string field, FieldBaseline<T> b, long sinceTick, string? targetKey = null)
+        {
+            var rows = tx.Query("SELECT tick FROM field_baselines WHERE server_user = $1 AND account = $2 AND item_key = $3 AND field = $4",
+                s.ServerUser, s.Account, itemKey, field);
+            if (rows.Count == 1 && rows[0].Long(0)!.Value > sinceTick)
+            {
+                return false;
+            }
+            Put(tx, s, itemKey, field, b, targetKey);
+            return true;
         }
 
         private static T Decode<T>(string? json) => json == null ? default! : JsonSerializer.Deserialize<T>(json)!;
@@ -879,14 +964,76 @@ namespace MovieParadise.Sync.Persistence
     /// </summary>
     public static class PendingApplications
     {
-        public static Guid Add(ISqlTransaction tx, Scope s, string itemId, string field, string? preimage, string? expected, DateTimeOffset now)
+        public static Guid Add(ISqlTransaction tx, Scope s, string itemId, string field, string? preimage, string? expected, DateTimeOffset now,
+            string? itemKey = null, string? mpValue = null, string? targetKey = null)
         {
             var id = Guid.NewGuid();
-            tx.Execute(@"INSERT INTO pending_applications (id, server_user, account, item_id, field, preimage, expected, created_at)
-                VALUES ($1, $2, $3, $4, $5, $6, $7, $8)", id.ToString("N"), s.ServerUser, s.Account, itemId, field, preimage, expected, Time.ToMs(now));
+            tx.Execute(@"INSERT INTO pending_applications (id, server_user, account, item_id, field, preimage, expected, created_at, created_tick, item_key, mp_value, target_key)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)", id.ToString("N"), s.ServerUser, s.Account, itemId, field, preimage, expected,
+                Time.ToMs(now), Ticks.Next(tx), itemKey, mpValue, targetKey);
             return id;
         }
 
+        /// <summary>One pending application, as recovery and finalization read it.</summary>
+        public sealed class Pending
+        {
+            public Guid Id;
+            public string ItemId = "";
+            public string Field = "";
+            public string? Expected;
+            public string? ItemKey;
+            public string? MpValue;
+            public string? TargetKey;
+            public long CreatedTick;
+            public bool Acknowledged;
+        }
+
+        /// <summary>
+        /// Whether an application of this field on this item is still outstanding (r48): until it is finalized or recovered,
+        /// neither half decides the field (the pair it will move is not known yet).
+        /// </summary>
+        public static bool Exists(ISqlTransaction tx, Scope s, string itemId, string field) =>
+            tx.Query("SELECT 1 FROM pending_applications WHERE server_user = $1 AND account = $2 AND item_id = $3 AND field = $4 LIMIT 1",
+                s.ServerUser, s.Account, itemId, field).Count > 0;
+
+        /// <summary>An application still outstanding whose finalization goes to this reconciliation key.</summary>
+        public static bool UnderKey(ISqlTransaction tx, Scope s, string itemKey) =>
+            tx.Query("SELECT 1 FROM pending_applications WHERE server_user = $1 AND account = $2 AND item_key = $3 LIMIT 1",
+                s.ServerUser, s.Account, itemKey).Count > 0;
+
+        /// <summary>The scope's pending applications created before <paramref name="before"/>, oldest first.</summary>
+        public static IReadOnlyList<Pending> Older(ISqlTransaction tx, Scope s, DateTimeOffset before)
+        {
+            var list = new List<Pending>();
+            foreach (var r in tx.Query(@"SELECT id, item_id, field, expected, item_key, mp_value, target_key, created_tick, acknowledged_at FROM pending_applications
+                WHERE server_user = $1 AND account = $2 AND created_at < $3 ORDER BY created_at, rowid", s.ServerUser, s.Account, Time.ToMs(before)))
+            {
+                list.Add(new Pending
+                {
+                    Id = Guid.ParseExact(r.Text(0)!, "N"), ItemId = r.Text(1)!, Field = r.Text(2)!, Expected = r.Text(3), ItemKey = r.Text(4),
+                    MpValue = r.Text(5), TargetKey = r.Text(6), CreatedTick = r.Long(7)!.Value, Acknowledged = !r.IsNull(8),
+                });
+            }
+            return list;
+        }
+
+        /// <summary>
+        /// Acknowledges, from a save's callback, only the pending applications that save itself carried (r49: an unrelated
+        /// save of the same item never acknowledges an application that never happened). Not deleted: the applier finalizes
+        /// it after the save, and recovery finalizes an acknowledged one. True when one was acknowledged.
+        /// </summary>
+        public static bool AcknowledgeIds(ISqlTransaction tx, Scope s, IReadOnlyCollection<Guid> ids, string itemId, string field, DateTimeOffset now)
+        {
+            var any = false;
+            foreach (var id in ids)
+            {
+                any |= tx.Execute(@"UPDATE pending_applications SET acknowledged_at = $5 WHERE id = $1 AND server_user = $2 AND account = $3 AND item_id = $4
+                    AND field = $6 AND acknowledged_at IS NULL", id.ToString("N"), s.ServerUser, s.Account, itemId, Time.ToMs(now), field) == 1;
+            }
+            return any;
+        }
+
+        /// <summary>Consumes a pending application of this field whose expected value is the observed one (recovery's read-back).</summary>
         public static bool ConsumeMatch(ISqlTransaction tx, Scope s, string itemId, string field, string? observed)
         {
             var rows = tx.Query(@"SELECT id, expected FROM pending_applications WHERE server_user = $1 AND account = $2 AND item_id = $3 AND field = $4

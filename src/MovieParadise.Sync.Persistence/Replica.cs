@@ -197,6 +197,32 @@ namespace MovieParadise.Sync.Persistence
             return list;
         }
 
+        /// <summary>The current replica's provider ids of a title: (provider, value) pairs, mp excluded.</summary>
+        public static IReadOnlyList<(string Provider, string Value)> IdsOf(ISqlTransaction tx, Scope s, long mediaId)
+        {
+            var list = new List<(string, string)>();
+            foreach (var r in tx.Query(@"SELECT i.provider, i.value FROM title_ids i
+                JOIN feed_state f ON f.server_user = i.server_user AND f.account = i.account AND f.replica = i.replica
+                WHERE i.server_user = $1 AND i.account = $2 AND i.media_id = $3 AND i.provider <> 'mp' ORDER BY i.provider", s.ServerUser, s.Account, mediaId))
+            {
+                list.Add((r.Text(0)!, r.Text(1)!));
+            }
+            return list;
+        }
+
+        /// <summary>The current replica's titles (media id, type), in id order.</summary>
+        public static IReadOnlyList<(long MediaId, string? MediaType)> All(ISqlTransaction tx, Scope s)
+        {
+            var list = new List<(long, string?)>();
+            foreach (var r in tx.Query(@"SELECT t.media_id, t.media_type FROM title_state t
+                JOIN feed_state f ON f.server_user = t.server_user AND f.account = t.account AND f.replica = t.replica
+                WHERE t.server_user = $1 AND t.account = $2 AND t.media_id IS NOT NULL ORDER BY t.media_id", s.ServerUser, s.Account))
+            {
+                list.Add((r.Long(0)!.Value, r.Text(1)));
+            }
+            return list;
+        }
+
         /// <summary>The coverage fence: every acknowledgement with a smaller tick is in the replica.</summary>
         public static long CoveredTick(ISqlTransaction tx, Scope s)
         {
@@ -222,6 +248,17 @@ namespace MovieParadise.Sync.Persistence
                 ON CONFLICT (server_user, account, target, field) DO UPDATE SET value = excluded.value, ack_tick = excluded.ack_tick",
                 s.ServerUser, s.Account, target, field, value, tick);
             return tick;
+        }
+
+        /// <summary>The target keys of acknowledgements a traversal begun at <paramref name="tick"/> covers (to wake their titles).</summary>
+        public static IReadOnlyList<string> CoveredBy(ISqlTransaction tx, Scope s, long tick)
+        {
+            var list = new List<string>();
+            foreach (var r in tx.Query("SELECT DISTINCT target FROM field_acks WHERE server_user = $1 AND account = $2 AND ack_tick < $3", s.ServerUser, s.Account, tick))
+            {
+                list.Add(r.Text(0)!);
+            }
+            return list;
         }
 
         /// <summary>The uncovered acknowledgement of a field: (true, its value), or (false, null) when the replica is authoritative.</summary>

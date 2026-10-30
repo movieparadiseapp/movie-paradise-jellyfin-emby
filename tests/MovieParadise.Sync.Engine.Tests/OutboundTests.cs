@@ -25,6 +25,7 @@ public class OutboundTests : IDisposable
     private Intake _intake = null!;
     private OutboundPlanner _planner = null!;
     private OutboxRunner _runner = null!;
+    private FeedFollower _feed = null!;
     private LinkBinding _link;
     private DateTimeOffset _now = T0;
     private bool _premium;
@@ -61,6 +62,7 @@ public class OutboundTests : IDisposable
         _intake = new Intake(_db, _host, _ => _premium);
         _planner = new OutboundPlanner(_db, A, resolver, _host, "jellyfin-test", () => _switches, () => _now);
         _runner = new OutboxRunner(_db, A, sender, pacer, _host, () => _now);
+        _feed = new FeedFollower(_db, A, sender, pacer, () => _now);
     }
 
     /// <summary>A caught-up replica holding these title entities (feed change JSON).</summary>
@@ -248,7 +250,7 @@ public class OutboundTests : IDisposable
         Assert.Equal(Sent(0).Key, Sent(_h.Seen.Count - 1).Key);
         Assert.Equal((true, "9"), In(tx => FieldAcks.Get(tx, A, "mp:5", "rating")));
         Assert.Equal(tick9, In(tx => tx.Query("SELECT ack_tick FROM field_acks WHERE target = 'mp:5' AND field = 'rating'")[0].Long(0)));
-        Assert.Equal(9.0, In(tx => Baselines.Get<double?>(tx, A, "mp:5", "rating")).Mp);
+        Assert.Equal(9.0, In(tx => Baselines.Get<double?>(tx, A, "item:m1", "rating")).Mp);
         // A third edit goes with if_current 9 and is accepted.
         Save(SaveReason.UpdateUserData, new ServerUserData { Rating = 10 });
         await Plan();
@@ -707,5 +709,156 @@ public class OutboundTests : IDisposable
         await Run();
         Assert.Equal("{\"items\":[20]}", _h.Seen[^1].Body);
         Assert.Equal(2, _h.Seen.Count);
+    }
+
+    // ---- r45 regressions --------------------------------------------------------------------------------------
+
+    /// <summary>A caught-up page of a traversal begun now, stored and folded by the real follower (export fences included).</summary>
+    private void Fold(string titleJson)
+    {
+        using (var tx = _db.Begin())
+        {
+            Replica.BeginTraversal(tx, A);
+            var body = Encoding.UTF8.GetBytes("{\"items\":[" + titleJson + "],\"next_cursor\":\"cx\",\"caught_up\":true}");
+            Feed.Receive(tx, A, null, "cx", true, body);
+            tx.Commit();
+        }
+        _feed.FoldStored();
+    }
+
+    /// <summary>C4b's application of MP's value, as its own save's callback and the pair it records.</summary>
+    private void ApplyAsC4b(double rating)
+    {
+        _intake.OnUserData(new UserDataSaved
+        {
+            UserId = "u1", ItemId = "m1", Reason = SaveReason.UpdateUserData, Data = new ServerUserData { Rating = rating }, At = _now, Item = Movie(), OwnSave = true,
+        });
+        In(tx => Baselines.Put(tx, A, "item:m1", ActionKinds.Rating, new FieldBaseline<double?>(rating, rating), "mp:5"));
+    }
+
+    // #1: an export stops being "ours" once authoritative MP state showed another value: MP's restored 8 then wins.
+    [Fact]
+    public async Task AnInterveningMpEditInvalidatesTheExport()
+    {
+        Setup(MovieTitle(5, 550));
+        Save(SaveReason.Other, new ServerUserData { Rating = 7 });
+        Save(SaveReason.UpdateUserData, new ServerUserData { Rating = 8 });
+        await Plan();
+        _h.Then(HttpStatusCode.OK, Items(Item(0, "ok")));
+        await Run(); // exported 8
+        _now = T0.AddMinutes(1);
+        Fold(MovieTitle(5, 550, "{\"library\":{\"status\":null,\"favorite\":false,\"rating\":6}}")); // MP changed to 6, covered
+        ApplyAsC4b(6);
+        Build(); // a restart
+        _now = T0.AddMinutes(2);
+        Save(SaveReason.UpdateUserData, new ServerUserData { Rating = 9 });
+        Fold(MovieTitle(5, 550, "{\"library\":{\"status\":null,\"favorite\":false,\"rating\":8}}")); // MP independently back to 8
+        await Plan();
+        Assert.Single(_h.Seen); // MP's 8 wins: 9 is not written
+        Assert.Empty(In(tx => Outbox.PendingOf(tx, A, _link.Generation)));
+        Assert.Contains(In(tx => Conflicts.Open(tx, A, 10)), c => c.Kind == "discarded_server_change");
+    }
+
+    // #1, the counterpart: an export still valid (no intervening MP state) lets the newer local change win.
+    [Fact]
+    public async Task OurOwnExportComingBackLetsANewerLocalChangeWin()
+    {
+        Setup(MovieTitle(5, 550));
+        Save(SaveReason.Other, new ServerUserData { Rating = 7 });
+        Save(SaveReason.Other, new ServerUserData { Rating = 7 }, Movie("m1b"));
+        In(tx =>
+        {
+            Baselines.Put(tx, A, "item:m1", ActionKinds.Rating, new FieldBaseline<double?>(7, 7), "mp:5");
+            Baselines.Put(tx, A, "item:m1b", ActionKinds.Rating, new FieldBaseline<double?>(7, 7), "mp:5");
+            return 0;
+        });
+        Save(SaveReason.UpdateUserData, new ServerUserData { Rating = 8 });
+        await Plan(); // A's 8 frozen
+        _now = T0.AddMinutes(1);
+        Save(SaveReason.UpdateUserData, new ServerUserData { Rating = 9 }, Movie("m1b"));
+        _h.Then(HttpStatusCode.OK, Items(Item(0, "ok")));
+        await Run(); // A's 8 acknowledged
+        await Plan(); // B: pair (7,7), MP 8 (our export of an older observation), server 9 -> 9 goes
+        _h.Then(HttpStatusCode.OK, Items(Item(0, "ok")));
+        await Run();
+        var item = Sent(1).Body.GetProperty("items")[0];
+        Assert.Equal((9.0, 8.0), (item.GetProperty("rating").GetDouble(), item.GetProperty("if_current").GetProperty("rating").GetDouble()));
+    }
+
+    // #2: a thumbs-up restoring the frozen numeric value is another observation: the lost proposal is never requeued.
+    [Fact]
+    public async Task AThumbsUpNeverRevivesALostNumericProposal()
+    {
+        Setup(MovieTitle(5, 550));
+        Save(SaveReason.Other, new ServerUserData { Rating = 7 });
+        Save(SaveReason.UpdateUserData, new ServerUserData { Rating = 10 });
+        await Plan();
+        _h.Then(HttpStatusCode.OK, "{\"items\":[" + Item(0, "deferred", "quota_exceeded") + "],\"complete\":false}", ("Retry-After", "60"));
+        await Run(); // 10 frozen and deferred
+        _now = T0.AddMinutes(1);
+        Fold(MovieTitle(5, 550, "{\"library\":{\"status\":null,\"favorite\":false,\"rating\":6}}"));
+        ApplyAsC4b(6);
+        Save(SaveReason.UpdateUserRating, new ServerUserData { Rating = 10, Likes = true }); // thumbs-up stores 10
+        Build(); // a restart
+        _now = T0.AddMinutes(2);
+        _h.Then(HttpStatusCode.OK, Items(Item(0, "conflict", "state_changed")));
+        await Run();
+        Assert.Empty(In(tx => Actions.Open(tx, A, 10)));
+        await Plan();
+        Assert.Equal(2, _h.Seen.Count); // nothing more is written
+    }
+
+    // ---- r46 regressions --------------------------------------------------------------------------------------
+
+    // #1: a traversal begun before the export delivers MP's 6; a later EMPTY covering traversal makes that 6 authoritative.
+    [Fact]
+    public async Task AnEmptyCoveringTraversalInvalidatesAnObsoleteExport()
+    {
+        Setup(MovieTitle(5, 550));
+        Save(SaveReason.Other, new ServerUserData { Rating = 7 });
+        Save(SaveReason.UpdateUserData, new ServerUserData { Rating = 8 });
+        await Plan();
+        In(tx => Replica.BeginTraversal(tx, A)); // T1 begins before the acknowledgement
+        _h.Then(HttpStatusCode.OK, Items(Item(0, "ok")));
+        await Run(); // exported 8
+        using (var tx = _db.Begin())
+        {
+            var body = Encoding.UTF8.GetBytes("{\"items\":[" + MovieTitle(5, 550, "{\"library\":{\"status\":null,\"favorite\":false,\"rating\":6}}") + "],\"next_cursor\":\"t1\",\"caught_up\":true}");
+            Feed.Receive(tx, A, null, "t1", true, body);
+            tx.Commit();
+        }
+        _feed.FoldStored(); // T1's page: begun before the ack, invalidates nothing
+        Assert.True(In(tx => TargetExports.Get(tx, A, "mp:5", ActionKinds.Rating)).Known);
+        using (var tx = _db.Begin())
+        {
+            Replica.BeginTraversal(tx, A); // T2 begins after the acknowledgement
+            Feed.Receive(tx, A, null, "t2", true, Encoding.UTF8.GetBytes("{\"items\":[],\"next_cursor\":\"t2\",\"caught_up\":true}"));
+            tx.Commit();
+        }
+        _feed.FoldStored(); // empty and caught up: the assembled replica's 6 is authoritative
+        Assert.False(In(tx => TargetExports.Get(tx, A, "mp:5", ActionKinds.Rating)).Known);
+        ApplyAsC4b(6);
+        Build(); // a restart
+        _now = T0.AddMinutes(2);
+        Save(SaveReason.UpdateUserData, new ServerUserData { Rating = 9 });
+        Fold(MovieTitle(5, 550, "{\"library\":{\"status\":null,\"favorite\":false,\"rating\":8}}"));
+        await Plan();
+        Assert.Single(_h.Seen); // MP's restored 8 wins
+        Assert.Empty(In(tx => Outbox.PendingOf(tx, A, _link.Generation)));
+    }
+
+    // #2: a thumbs operation storing an equal rating is a new observation; a favorite toggle is not one of the rating.
+    [Fact]
+    public void AThumbsUpReobservesAnEqualRatingAFavoriteToggleDoesNot()
+    {
+        Setup(MovieTitle(5, 550));
+        Save(SaveReason.Other, new ServerUserData { Rating = 7 });
+        Save(SaveReason.UpdateUserData, new ServerUserData { Rating = 10 });
+        var numeric = In(tx => ObservedFields.TickOf(tx, "u1", "m1", "rating"));
+        Save(SaveReason.UpdateUserRating, new ServerUserData { Rating = 10, IsFavorite = true }); // a favorite toggle
+        Assert.Equal(numeric, In(tx => ObservedFields.TickOf(tx, "u1", "m1", "rating")));
+        Save(SaveReason.UpdateUserRating, new ServerUserData { Rating = 10, IsFavorite = true, Likes = true }); // thumbs-up, rating already 10
+        Assert.NotEqual(numeric, In(tx => ObservedFields.TickOf(tx, "u1", "m1", "rating")));
+        Assert.Equal(PlayedProvenance.NonExportable, In(tx => ObservedFields.Get(tx, "u1", "m1", "rating")).Provenance);
     }
 }

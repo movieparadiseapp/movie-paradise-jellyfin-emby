@@ -28,11 +28,16 @@ internal sealed class GateHost : IMediaServerHost
 
     public Task<ServerItemView?> ItemAsync(string userId, string itemId, CancellationToken ct) => throw new NotSupportedException();
     public Task<IReadOnlyList<ProviderIds?>> CoveredEpisodeIdsAsync(string itemId, CancellationToken ct) => throw new NotSupportedException();
-    public Task<IReadOnlyList<string>> SharedGroupAsync(string itemId, CancellationToken ct) => throw new NotSupportedException();
+    /// <summary>Emby-style shared user-data groups (item -> its group); Jellyfin's behavior (each item alone) by default.</summary>
+    public Dictionary<string, string[]> Groups = new();
+
+    public Task<IReadOnlyList<string>> SharedGroupAsync(string itemId, CancellationToken ct) =>
+        Task.FromResult<IReadOnlyList<string>>(Groups.TryGetValue(itemId, out var g) ? g : new[] { itemId });
     public bool IsPlaybackActive(string userId, IReadOnlyCollection<string> itemIds) => false;
     public Task ApplyUserDataAsync(string userId, string itemId, UserDataChange change, CancellationToken ct) => throw new NotSupportedException();
     public Task<IReadOnlyList<string>?> PlaylistItemsAsync(string userId, string playlistId, CancellationToken ct) => throw new NotSupportedException();
-    public Task<string> CreatePlaylistAsync(string userId, string name, IReadOnlyList<string> itemIds, CancellationToken ct) => throw new NotSupportedException();
+    public Task<string> CreatePlaylistAsync(string userId, string name, string ownerToken, IReadOnlyList<string> itemIds, CancellationToken ct) => throw new NotSupportedException();
+    public Task<string?> FindPlaylistByTokenAsync(string userId, string ownerToken, CancellationToken ct) => throw new NotSupportedException();
     public Task SetPlaylistItemsAsync(string userId, string playlistId, IReadOnlyList<string> itemIds, CancellationToken ct) => throw new NotSupportedException();
 }
 
@@ -193,16 +198,27 @@ public class IntakeTests : IDisposable
         Assert.Equal(new[] { 8.5, 6 }, exported);
     }
 
+    // C4b v3: ownership by operation. An event the host raised during our own save is ours (its pending application is
+    // acknowledged, not deleted; nothing in it exports); a genuine edit is its own event and exports, whatever its value.
     [Fact]
-    public void OurOwnProjectionIsSkippedBesideAGenuineEdit()
+    public void OurOwnSaveIsSkippedAndAGenuineEditOfTheSameValueExports()
     {
         Setup();
         Save(SaveReason.Other, new ServerUserData { IsFavorite = false, Rating = 5 });
-        In(tx => PendingApplications.Add(tx, A, "m1", "favorite", "0", "1", T0));
-        Save(SaveReason.UpdateUserData, new ServerUserData { IsFavorite = true, Rating = 9 });
-        var a = Assert.Single(Open());
-        Assert.Equal((ActionKinds.Rating, 9.0), (a.Kind, P(a).GetProperty("value").GetDouble()));
+        var application = In(tx => PendingApplications.Add(tx, A, "m1", "favorite", "0", "1", T0));
+        _intake.OnUserData(new UserDataSaved
+        {
+            UserId = "u1", ItemId = "m1", Reason = SaveReason.UpdateUserData, Data = new ServerUserData { IsFavorite = true, Rating = 5 }, At = T0,
+            Item = Movie(), OwnSave = true, Applications = new[] { application },
+        });
+        Assert.Empty(Open());
         Assert.Equal(PlayedProvenance.NonExportable, In(tx => ObservedFields.Get(tx, "u1", "m1", "favorite")).Provenance);
+        Assert.Equal(1L, In(tx => tx.Query("SELECT COUNT(*) FROM pending_applications WHERE acknowledged_at IS NOT NULL")[0].Long(0)));
+        // A genuine edit is never matched by value: the person's own favorite of another item with an equal intent exports.
+        Save(SaveReason.Other, new ServerUserData { IsFavorite = false }, Movie("m2"));
+        In(tx => PendingApplications.Add(tx, A, "m2", "favorite", "0", "1", T0));
+        Save(SaveReason.UpdateUserRating, new ServerUserData { IsFavorite = true }, Movie("m2"));
+        Assert.Equal((ActionKinds.Favorite, "m2"), Assert.Single(Open()) is var a ? (a.Kind, a.ItemId) : default);
         // Emby: a client edit arrives as Import and never exports.
         Save(SaveReason.Import, new ServerUserData { IsFavorite = false, Rating = 4 });
         Assert.Single(Open());

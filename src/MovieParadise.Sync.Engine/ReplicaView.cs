@@ -39,6 +39,9 @@ namespace MovieParadise.Sync.Engine
             _state = state;
         }
 
+        /// <summary>A view over a title state as a feed change carries it.</summary>
+        public static ReplicaView Parse(JsonElement state) => new ReplicaView(state.Clone());
+
         public static ReplicaView Of(ReplicaTitle? title) =>
             new ReplicaView(title == null ? default : JsonDocument.Parse(title.State).RootElement.Clone());
 
@@ -82,6 +85,65 @@ namespace MovieParadise.Sync.Engine
             }
             return list;
         }
+
+        /// <summary>A movie's watched summary: watched (the feed's movie `watched` is non-null), its plays and latest date.</summary>
+        public (bool Watched, int Plays, DateTimeOffset? Last) MovieWatched()
+        {
+            if (_state.ValueKind != JsonValueKind.Object || !_state.TryGetProperty("watched", out var w) || w.ValueKind != JsonValueKind.Object)
+            {
+                return (false, 0, null);
+            }
+            var plays = w.TryGetProperty("plays", out var p) && p.ValueKind == JsonValueKind.Number ? p.GetInt32() : 0;
+            DateTimeOffset? last = w.TryGetProperty("last_watched_at", out var l) && l.ValueKind == JsonValueKind.String ? l.GetDateTimeOffset() : (DateTimeOffset?)null;
+            return (true, plays, last);
+        }
+
+        /// <summary>An episode's watched summary by its catalog id: present in watched.seasons[].episodes[] (claimed included).</summary>
+        public (bool Watched, int Plays, bool Claimed, DateTimeOffset? Last) EpisodeWatched(long episodeMpId)
+        {
+            if (_state.ValueKind == JsonValueKind.Object && _state.TryGetProperty("watched", out var w) && w.ValueKind == JsonValueKind.Object
+                && w.TryGetProperty("seasons", out var seasons) && seasons.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var season in seasons.EnumerateArray())
+                {
+                    if (!season.TryGetProperty("episodes", out var eps) || eps.ValueKind != JsonValueKind.Array)
+                    {
+                        continue;
+                    }
+                    foreach (var e in eps.EnumerateArray())
+                    {
+                        if (e.TryGetProperty("ids", out var ids) && ids.TryGetProperty("mp", out var mp) && mp.ValueKind == JsonValueKind.Number && mp.GetInt64() == episodeMpId)
+                        {
+                            var plays = e.TryGetProperty("plays", out var p) && p.ValueKind == JsonValueKind.Number ? p.GetInt32() : 0;
+                            var claimed = e.TryGetProperty("claimed", out var c) && c.ValueKind == JsonValueKind.True;
+                            DateTimeOffset? last = e.TryGetProperty("last_watched_at", out var l) && l.ValueKind == JsonValueKind.String ? l.GetDateTimeOffset() : (DateTimeOffset?)null;
+                            return (true, plays, claimed, last);
+                        }
+                    }
+                }
+            }
+            return (false, 0, false, null);
+        }
+
+        /// <summary>The title's playback point for the movie (null episode) or an episode: its position and event time.</summary>
+        public (long PositionMs, DateTimeOffset EventAt)? Point(long? episodeMpId)
+        {
+            foreach (var p in Array("playback"))
+            {
+                if (episodeMpId == null ? p.TryGetProperty("type", out var t) && t.GetString() == "movie" : EpisodeMp(p) == episodeMpId)
+                {
+                    if (p.TryGetProperty("position_ms", out var pos) && pos.ValueKind == JsonValueKind.Number
+                        && p.TryGetProperty("event_at", out var at) && at.ValueKind == JsonValueKind.String)
+                    {
+                        return (pos.GetInt64(), at.GetDateTimeOffset());
+                    }
+                }
+            }
+            return null;
+        }
+
+        /// <summary>On the MP watchlist.</summary>
+        public bool OnWatchlist => _state.ValueKind == JsonValueKind.Object && _state.TryGetProperty("on_watchlist", out var w) && w.ValueKind == JsonValueKind.True;
 
         /// <summary>An episode watched by marking the whole show (watched without plays), as watched/shows reports it.</summary>
         public bool Claimed(long episodeMpId)

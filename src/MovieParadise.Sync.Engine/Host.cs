@@ -73,12 +73,22 @@ namespace MovieParadise.Sync.Engine
         public bool? Played { get; set; }
         public int? PlayCount { get; set; }
         public DateTimeOffset? LastPlayedDate { get; set; }
+
+        /// <summary>Remove the last played date (a projection that became undated); <see cref="LastPlayedDate"/> null only leaves it.</summary>
+        public bool ClearLastPlayedDate { get; set; }
+
         public bool? IsFavorite { get; set; }
 
         /// <summary>Set the rating (<see cref="ClearRating"/> to remove it).</summary>
         public double? Rating { get; set; }
         public bool ClearRating { get; set; }
         public long? PlaybackPositionTicks { get; set; }
+
+        /// <summary>
+        /// The pending applications this save carries (r49). The host hands them back, unchanged, on every callback it raises
+        /// during this ApplyUserDataAsync call (<see cref="UserDataSaved.Applications"/>): only they are acknowledged by it.
+        /// </summary>
+        public IReadOnlyList<Guid> Applications { get; set; } = Array.Empty<Guid>();
     }
 
     public enum PlaybackEventKind
@@ -127,6 +137,18 @@ namespace MovieParadise.Sync.Engine
 
         /// <summary>The item's identity as the host has it at the save.</summary>
         public ServerItemView Item { get; set; } = new ServerItemView();
+
+        /// <summary>
+        /// The host raised this event during the plugin's own ApplyUserDataAsync call (C4b v3): the plugin's projection,
+        /// never an edit. Ownership is by operation, never by value.
+        /// </summary>
+        public bool OwnSave { get; set; }
+
+        /// <summary>
+        /// For an <see cref="OwnSave"/>: the <see cref="UserDataChange.Applications"/> of the change being applied (r49: an
+        /// application is acknowledged only by the save that carried it, never by another save of the same item).
+        /// </summary>
+        public IReadOnlyList<Guid> Applications { get; set; } = Array.Empty<Guid>();
     }
 
     /// <summary>
@@ -164,13 +186,22 @@ namespace MovieParadise.Sync.Engine
         Task ApplyUserDataAsync(string userId, string itemId, UserDataChange change, CancellationToken ct);
 
         /// <summary>
-        /// The plugin's own To Watch playlist of the user, found by the plugin-owned id it was created with (never by
-        /// name: a user playlist with the same name is never touched); null when it does not exist.
+        /// The plugin's own To Watch playlist of the user, found by the playlist id it was created with (never by name: a
+        /// user playlist with the same name is never touched); null when it does not exist.
         /// </summary>
         Task<IReadOnlyList<string>?> PlaylistItemsAsync(string userId, string playlistId, CancellationToken ct);
 
-        /// <summary>Creates the plugin's playlist for the user and returns its id.</summary>
-        Task<string> CreatePlaylistAsync(string userId, string name, IReadOnlyList<string> itemIds, CancellationToken ct);
+        /// <summary>
+        /// Creates the plugin's playlist for the user with <paramref name="ownerToken"/> stored in a plugin-owned
+        /// attribute of the playlist, and returns its id.
+        /// </summary>
+        Task<string> CreatePlaylistAsync(string userId, string name, string ownerToken, IReadOnlyList<string> itemIds, CancellationToken ct);
+
+        /// <summary>
+        /// The user's playlist carrying <paramref name="ownerToken"/> (a creation whose id was never recorded), or null.
+        /// A host that cannot look playlists up by token throws NotSupportedException (the playlist goes to review).
+        /// </summary>
+        Task<string?> FindPlaylistByTokenAsync(string userId, string ownerToken, CancellationToken ct);
 
         Task SetPlaylistItemsAsync(string userId, string playlistId, IReadOnlyList<string> itemIds, CancellationToken ct);
     }

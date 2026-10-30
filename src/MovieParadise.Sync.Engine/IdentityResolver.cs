@@ -252,6 +252,36 @@ namespace MovieParadise.Sync.Engine
             }
         }
 
+        /// <summary>The wait reason of an index whose show the catalog no longer has (404 title_not_found).</summary>
+        public const string TitleNotFound = "title_not_found";
+
+        /// <summary>
+        /// A show's complete index from a traversal begun at or after <paramref name="since"/> (a clear's verification: the
+        /// whole show's identity view as of the candidate, r49; the stored index is never used). A traversal begun earlier is
+        /// dropped; one begun since is resumed after a wait, and its completion replaces the stored index.
+        /// </summary>
+        public async Task<(IReadOnlyList<MpEpisode>? Episodes, Resolution? Wait)> FreshIndexAsync(GateHold hold, LinkBinding link, long showMpId,
+            DateTimeOffset since, CancellationToken ct)
+        {
+            In(tx =>
+            {
+                var t = Identity.Traversal(tx, _scope, showMpId, _now());
+                if (t != null && t.Value.StartedAt < since)
+                {
+                    Identity.DropTraversal(tx, _scope, showMpId);
+                }
+            });
+            var r = await IndexAsync(hold, link, showMpId, null, ct).ConfigureAwait(false);
+            return (r.Episodes, r.Wait);
+        }
+
+        /// <summary>The show's complete index (stored, or built now), or a wait (C4b maps MP episodes to server episodes with it).</summary>
+        public async Task<(IReadOnlyList<MpEpisode>? Episodes, Resolution? Wait)> IndexForAsync(GateHold hold, LinkBinding link, long showMpId, CancellationToken ct)
+        {
+            var r = await IndexAsync(hold, link, showMpId, Identity.IndexFor, ct).ConfigureAwait(false);
+            return (r.Episodes, r.Wait);
+        }
+
         private sealed class IndexResult
         {
             public IReadOnlyList<MpEpisode>? Episodes;
@@ -262,14 +292,14 @@ namespace MovieParadise.Sync.Engine
         }
 
         /// <summary>
-        /// The show's complete index, read from the journal when younger than <paramref name="maxAge"/>, else built by a
+        /// The show's complete index, read from the journal when younger than <paramref name="maxAge"/> (null: never), else built by a
         /// traversal of its episodes. An incomplete traversal is stored page by page under the account that owns its
         /// cursor (r36): a wait (pacing, 429, 503, a malformed page) or a restart resumes it where it stopped, and only a
         /// complete traversal becomes the index. A structure change (409 or a new epoch) starts it again.
         /// </summary>
-        private async Task<IndexResult> IndexAsync(GateHold hold, LinkBinding link, long show, TimeSpan maxAge, CancellationToken ct)
+        private async Task<IndexResult> IndexAsync(GateHold hold, LinkBinding link, long show, TimeSpan? maxAge, CancellationToken ct)
         {
-            var stored = In(tx => Identity.Index(tx, show, _now(), null, maxAge));
+            var stored = maxAge == null ? null : In(tx => Identity.Index(tx, show, _now(), null, maxAge.Value));
             if (stored != null)
             {
                 var fresh = In(tx => Identity.Index(tx, show, _now(), null, UnlistedRetry)) != null;
@@ -303,6 +333,12 @@ namespace MovieParadise.Sync.Engine
                         In(tx => Identity.DropTraversal(tx, _scope, show));
                         restarted = true;
                         break;
+                    }
+                    if (answer.Status == 404 && answer.ErrorCode == "title_not_found")
+                    {
+                        // The show is gone from the catalog (removed or suppressed): no index exists to wait for (r49).
+                        In(tx => Identity.DropTraversal(tx, _scope, show));
+                        return new IndexResult { Wait = Resolution.Wait(TitleNotFound, _now() + UnlistedRetry) };
                     }
                     if (page == null)
                     {

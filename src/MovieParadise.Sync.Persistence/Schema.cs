@@ -293,12 +293,71 @@ ALTER TABLE actions ADD COLUMN watch INTEGER NOT NULL DEFAULT 0;
 CREATE INDEX actions_by_play ON actions (server_user, account, play_id);
 CREATE INDEX actions_by_target ON actions (server_user, account, target_key, kind, state);
 ",
+            // 3: the server application (C4b design v7) and the reconciliation rules it needed in both halves: one per-item
+            // reconciliation store (pairs with ticks), observation identity, lost proposals, export provenance, pending
+            // applications acknowledged then finalized, the dirty-title queue and its daily sweep, the To Watch playlist.
+            @"
+CREATE TABLE apply_dirty (
+    server_user     TEXT NOT NULL,
+    account         INTEGER NOT NULL,
+    media_id        INTEGER NOT NULL,
+    marked_at       INTEGER NOT NULL,
+    PRIMARY KEY (server_user, account, media_id)
+);
+CREATE TABLE playlists (
+    server_user     TEXT PRIMARY KEY,
+    owner_token     TEXT NOT NULL,
+    playlist_id     TEXT,
+    state           TEXT NOT NULL,
+    contents        TEXT,
+    updated_at      INTEGER NOT NULL
+);
+CREATE TABLE target_exports (
+    server_user     TEXT NOT NULL,
+    account         INTEGER NOT NULL,
+    target_key      TEXT NOT NULL,
+    field           TEXT NOT NULL,
+    value           TEXT,
+    source_observed_at INTEGER NOT NULL,
+    ack_tick        INTEGER NOT NULL,
+    invalidated     INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (server_user, account, target_key, field)
+);
+ALTER TABLE pending_applications ADD COLUMN acknowledged_at INTEGER;
+ALTER TABLE pending_applications ADD COLUMN created_tick INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE pending_applications ADD COLUMN item_key TEXT;
+ALTER TABLE pending_applications ADD COLUMN mp_value TEXT;
+ALTER TABLE pending_applications ADD COLUMN target_key TEXT;
+ALTER TABLE observed_fields ADD COLUMN tick INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE field_baselines ADD COLUMN tick INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE field_baselines ADD COLUMN target_key TEXT;
+ALTER TABLE actions ADD COLUMN baseline_key TEXT;
+ALTER TABLE actions ADD COLUMN obs_tick INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE actions ADD COLUMN lost INTEGER NOT NULL DEFAULT 0;
+CREATE TABLE item_keys (
+    server_user     TEXT NOT NULL,
+    account         INTEGER NOT NULL,
+    item_id         TEXT NOT NULL,
+    key             TEXT NOT NULL,
+    PRIMARY KEY (server_user, account, item_id)
+);
+CREATE INDEX item_keys_by_key ON item_keys (server_user, account, key);
+CREATE TABLE apply_sweep (
+    server_user     TEXT NOT NULL,
+    account         INTEGER NOT NULL,
+    last_at         INTEGER NOT NULL,
+    PRIMARY KEY (server_user, account)
+);
+",
         };
 
         public static int LatestVersion => Migrations.Length;
 
         /// <summary>Brings the database to <see cref="LatestVersion"/>.</summary>
-        public static void Migrate(ISqlDatabase db)
+        public static void Migrate(ISqlDatabase db) => Migrate(db, Migrations.Length);
+
+        /// <summary>Brings the database to <paramref name="target"/> (tests: a journal of an earlier build).</summary>
+        internal static void Migrate(ISqlDatabase db, int target)
         {
             using (var tx = db.Begin())
             {
@@ -319,7 +378,7 @@ CREATE INDEX actions_by_target ON actions (server_user, account, target_key, kin
                         throw new InvalidOperationException(
                             $"the plugin's database is at version {current}, newer than this plugin ({Migrations.Length}): install the newer plugin again");
                     }
-                    if (current == Migrations.Length)
+                    if (current >= target)
                     {
                         return;
                     }

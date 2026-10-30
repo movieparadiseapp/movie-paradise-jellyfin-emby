@@ -294,6 +294,7 @@ public class JournalTests : IDisposable
             Assert.Null(Feed.NextUnapplied(tx, A));
             Assert.Null(Feed.NextUnapplied(tx, B));
             Assert.False(PendingApplications.ConsumeMatch(tx, A, "item-1", "favorite", "true"));
+            Assert.False(PendingApplications.ConsumeMatch(tx, B, "item-1", "favorite", "true"));
             Assert.False(Baselines.Get<bool>(tx, A, "mp:1", "favorite").Known);
             Assert.Null(Mappings.Get(tx, A, "item-1"));
             Assert.Empty(Outbox.Due(tx, A, genA, T0, 10));
@@ -394,12 +395,36 @@ public class JournalTests : IDisposable
         PendingApplications.Add(tx, A, "item-1", "favorite", "false", "true", T0);
         PendingApplications.Add(tx, A, "item-1", "favorite", "true", "false", T0.AddSeconds(1));
         Assert.False(PendingApplications.ConsumeMatch(tx, A, "item-1", "favorite", "maybe"));
-        Assert.False(PendingApplications.ConsumeMatch(tx, B, "item-1", "favorite", "false"));
+        Assert.False(PendingApplications.ConsumeMatch(tx, B, "item-1", "favorite", "false")); // never across accounts
         Assert.True(PendingApplications.ConsumeMatch(tx, A, "item-1", "favorite", "false"));
         Assert.False(PendingApplications.ConsumeMatch(tx, A, "item-1", "favorite", "false"));
         var stale = Assert.Single(PendingApplications.Stale(tx, A, T0.AddMinutes(1)));
         Assert.Equal(("item-1", "favorite", "true"), (stale.ItemId, stale.Field, stale.Expected));
         PendingApplications.Remove(tx, stale.Id);
         Assert.Empty(PendingApplications.Stale(tx, A, T0.AddMinutes(1)));
+    }
+
+    // r48: a journal of the C4a build (version 2) gains migration 3 and keeps its rows.
+    [Fact]
+    public void AVersion2JournalUpgradesInPlace()
+    {
+        var db = new MsSqliteDatabase(_f.Path);
+        Schema.Migrate(db, 2);
+        using (var tx = db.Begin())
+        {
+            tx.Execute(@"INSERT INTO actions (id, server_user, account, kind, item_id, observed_at, payload, provenance, state, created_at, updated_at)
+                VALUES ('a1', 'user-1', 100, 'rating', 'i1', 0, '{}', 'Explicit', 'pending', 0, 0)");
+            Assert.Equal(2L, tx.Query("SELECT version FROM schema_version")[0].Long(0));
+            tx.Commit();
+        }
+        Schema.Migrate(db);
+        using (var tx = db.Begin())
+        {
+            Assert.Equal((long)Schema.LatestVersion, tx.Query("SELECT version FROM schema_version")[0].Long(0));
+            var a = Actions.Get(tx, A, "a1")!;
+            Assert.Equal((0L, false, (string?)null), (a.ObsTick, a.Lost, a.BaselineKey));
+            Assert.Empty(ApplyDirty.Next(tx, A, 10));
+            tx.Commit();
+        }
     }
 }

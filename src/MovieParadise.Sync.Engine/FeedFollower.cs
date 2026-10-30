@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Globalization;
 using System.Net.Http;
 using System.Text.Json;
@@ -119,7 +120,7 @@ namespace MovieParadise.Sync.Engine
         }
 
         /// <summary>Folds the pages stored but not folded yet (a restart between the two transactions).</summary>
-        private void FoldStored()
+        internal void FoldStored()
         {
             while (true)
             {
@@ -143,9 +144,42 @@ namespace MovieParadise.Sync.Engine
         {
             In(tx =>
             {
+                var traversal = tx.Query("SELECT traversal_tick FROM feed_pages WHERE server_user = $1 AND account = $2 AND seq = $3",
+                    _scope.ServerUser, _scope.Account, seq)[0].Long(0)!.Value;
+                // The acks this caught-up page will cover: their titles were held back and are applied again now (r48).
+                var woken = page.CaughtUp ? FieldAcks.CoveredBy(tx, _scope, traversal) : (IReadOnlyList<string>)Array.Empty<string>();
                 Replica.Fold(tx, _scope, seq, page);
+                foreach (var key in woken)
+                {
+                    if (OutboxRunner.TryParseKey(key, out var title, out _))
+                    {
+                        ApplyDirty.Mark(tx, _scope, title, _now());
+                    }
+                }
+                if (page.CaughtUp)
+                {
+                    // Coverage advanced to this traversal (r46): every export acknowledged before it began is checked against
+                    // the ASSEMBLED replica, titles absent from this page included (an earlier, pre-ack traversal may have
+                    // folded MP's change; this one, even empty, makes it authoritative).
+                    foreach (var (key, field, value, ackTick) in TargetExports.Valid(tx, _scope))
+                    {
+                        if (ackTick < traversal && OutboxRunner.TryParseKey(key, out var title, out var episode)
+                            && !string.Equals(Current(tx, title, episode, field), value, StringComparison.Ordinal))
+                        {
+                            TargetExports.Invalidate(tx, _scope, key, field);
+                        }
+                    }
+                }
                 foreach (var c in page.Items!)
                 {
+                    if (c.Entity == "title" && c.MediaId != null)
+                    {
+                        InvalidateExports(tx, c, traversal);
+                    }
+                    if (c.Entity == "title" && c.MediaId != null)
+                    {
+                        ApplyDirty.Mark(tx, _scope, c.MediaId.Value, _now()); // the server application looks at it (C4b)
+                    }
                     if (c.Entity == "title" && c.Op == "upsert" && c.Media?.Type == "show" && c.Media.Ids != null && c.Media.Ids.Mp > 0)
                     {
                         var epoch = StructureEpoch(c.State);
@@ -157,6 +191,44 @@ namespace MovieParadise.Sync.Engine
                 }
                 Feed.MarkApplied(tx, _scope, seq);
             });
+        }
+
+        /// <summary>
+        /// An export stops counting as "our value coming back" once AUTHORITATIVE MP state shows another value (C4b v6): a
+        /// page of a traversal begun after the export's acknowledgement whose state of that field differs. An older page
+        /// (begun before the ack) may still show the value from before our write and invalidates nothing.
+        /// </summary>
+        private void InvalidateExports(ISqlTransaction tx, FeedChange c, long traversalTick)
+        {
+            foreach (var (key, field, value, ackTick) in TargetExports.OfTitle(tx, _scope, c.MediaId!.Value))
+            {
+                if (traversalTick <= ackTick)
+                {
+                    continue;
+                }
+                string? now = null;
+                if (c.Op == "upsert")
+                {
+                    var view = ReplicaView.Parse(c.State);
+                    var parts = key.Split('/');
+                    var episode = parts.Length == 2 && parts[1].StartsWith("ep:", StringComparison.Ordinal)
+                        ? long.Parse(parts[1].Substring(3), CultureInfo.InvariantCulture) : (long?)null;
+                    now = field == ActionKinds.Favorite ? (view.Favorite ? "1" : "0")
+                        : (episode == null ? view.Rating : view.EpisodeRating(episode.Value))?.ToString("R", CultureInfo.InvariantCulture);
+                }
+                if (!string.Equals(now, value, StringComparison.Ordinal))
+                {
+                    TargetExports.Invalidate(tx, _scope, key, field);
+                }
+            }
+        }
+
+        /// <summary>The replica's current value of a field of a target (the encoding observed_fields and exports use).</summary>
+        private string? Current(ISqlTransaction tx, long title, long? episode, string field)
+        {
+            var view = ReplicaView.Of(Replica.Title(tx, _scope, title));
+            return field == ActionKinds.Favorite ? (view.Favorite ? "1" : "0")
+                : (episode == null ? view.Rating : view.EpisodeRating(episode.Value))?.ToString("R", CultureInfo.InvariantCulture);
         }
 
         /// <summary>The show's structure epoch as the title's state carries it (its watched state, else an episode rating).</summary>

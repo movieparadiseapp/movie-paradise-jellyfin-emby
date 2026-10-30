@@ -45,6 +45,12 @@ namespace MovieParadise.Sync.Engine
 
         public void OnPlayback(PlaybackEvent e)
         {
+            using (var tx = _db.Begin())
+            {
+                // Local playback position with its time (C4b v7, resume): an MP point is applied only when newer than this.
+                ObservedFields.Put(tx, e.UserId, e.ItemId, "position", e.PositionMs.ToString(CultureInfo.InvariantCulture), PlayedProvenance.Observed, e.At);
+                tx.Commit();
+            }
             if (e.Kind != PlaybackEventKind.Started && e.Kind != PlaybackEventKind.Stopped)
             {
                 return; // progress, pause and resume are live scrobbles only (step 7), never journaled
@@ -63,7 +69,7 @@ namespace MovieParadise.Sync.Engine
                     return; // r38: the session began under another account's link; that account's work was fenced
                 }
                 var scope = new Scope(e.UserId, conn.Account);
-                ServerItems.Put(tx, Record(e.Item), e.At);
+                Discovered(tx, scope, e.Item, e.At);
                 var play = Plays.Get(tx, scope, e.PlaySessionId) ?? Plays.Start(tx, scope, e.ItemId, e.PlaySessionId,
                     RouteAtStart(e.UserId, e.Item), conn.Generation, IsMulti(e.Item), e.At);
                 if (e.Kind == PlaybackEventKind.Stopped && !RecordStop(tx, scope, play, e))
@@ -154,8 +160,15 @@ namespace MovieParadise.Sync.Engine
             using (var tx = _db.Begin())
             {
                 var conn = SqlConnectionStore.Load(tx, e.UserId);
-                ServerItems.Put(tx, Record(e.Item), e.At);
                 var scope = conn == null ? null : (Scope?)new Scope(e.UserId, conn.Account);
+                if (scope != null)
+                {
+                    Discovered(tx, scope.Value, e.Item, e.At);
+                }
+                else
+                {
+                    ServerItems.Put(tx, Record(e.Item), e.At);
+                }
                 var blocked = !TraktRules.SyncAllowed(gate);
                 var d = e.Data;
                 Field(tx, scope, e, "played", Flag(d.Played), blocked, (prev, now) =>
@@ -171,13 +184,18 @@ namespace MovieParadise.Sync.Engine
                     e.Reason == SaveReason.UpdateUserRating || e.Reason == SaveReason.UpdateUserData
                         ? (ActionKinds.Favorite, new Dictionary<string, object?> { ["value"] = d.IsFavorite })
                         : ((string, Dictionary<string, object?>)?)null);
-                Field(tx, scope, e, "rating", d.Rating?.ToString("R", CultureInfo.InvariantCulture), blocked, (prev, now) =>
+                // A thumbs operation (Jellyfin: UpdateUserRating changing the likes) stores a rating even when it equals the old
+                // one: it is a NEW observation of the rating (r46), unlike a favorite toggle carrying an unchanged rating.
+                var likes = d.Likes == null ? null : Flag(d.Likes.Value);
+                var thumbs = e.Reason == SaveReason.UpdateUserRating
+                    && !string.Equals(ObservedFields.Get(tx, e.UserId, e.ItemId, "likes").Value, likes, StringComparison.Ordinal);
+                Field(tx, scope, e, "rating", d.Rating?.ToString("R", CultureInfo.InvariantCulture), blocked, reobserve: thumbs, eligible: (prev, now) =>
                     // Jellyfin: a numeric rating only from UpdateUserData (thumbs store 10/1 through UpdateUserRating);
                     // a removal is never exported; Emby client edits arrive as Import.
                     e.Reason == SaveReason.UpdateUserData && d.Rating != null
                         ? (ActionKinds.Rating, new Dictionary<string, object?> { ["value"] = d.Rating })
                         : ((string, Dictionary<string, object?>)?)null);
-                Field(tx, scope, e, "likes", d.Likes == null ? null : Flag(d.Likes.Value), blocked, (prev, now) => null);
+                Field(tx, scope, e, "likes", likes, blocked, (prev, now) => null);
                 tx.Commit();
             }
         }
@@ -187,28 +205,48 @@ namespace MovieParadise.Sync.Engine
         /// turned into an action when <paramref name="eligible"/> says its reason may export it.
         /// </summary>
         private static void Field(ISqlTransaction tx, Scope? scope, UserDataSaved e, string field, string? value, bool blocked,
-            Func<string?, string?, (string Kind, Dictionary<string, object?> Extra)?> eligible)
+            Func<string?, string?, (string Kind, Dictionary<string, object?> Extra)?> eligible, bool reobserve = false)
         {
             var (seen, previous, _) = ObservedFields.Get(tx, e.UserId, e.ItemId, field);
+            var stored = seen;
             if (!seen && BaselineState.Done(tx, e.UserId))
             {
                 // An item the link-time pass did not see (added to the server since): its fields started at the defaults.
                 seen = true;
                 previous = field == "played" || field == "favorite" ? "0" : null;
             }
-            if (seen && string.Equals(previous, value, StringComparison.Ordinal))
+            // Our own save, by operation (the host flags events raised by its ApplyUserDataAsync), never by value: the pending
+            // applications THAT save carried are acknowledged (finalized by the applier), even when the value did not change;
+            // another field's outstanding application is not (r49).
+            var own = e.OwnSave;
+            if (own && scope != null)
             {
-                return;
+                PendingApplications.AcknowledgeIds(tx, scope.Value, e.Applications, e.ItemId, field, e.At);
             }
-            if (scope != null && field == "played" && value == "1")
+            if (scope != null && !own && field == "played" && value == "1")
             {
-                // Played again, by any path (a playback save included): a waiting unwatch is obsolete (r38).
+                // Played again by the user, by any path (a playback save included): a waiting unwatch is obsolete (r38).
                 Actions.Supersede(tx, scope.Value, ActionKinds.Unplayed, e.ItemId, e.At);
             }
-            var own = scope != null && PendingApplications.ConsumeMatch(tx, scope.Value, e.ItemId, field, value);
+            if (seen && string.Equals(previous, value, StringComparison.Ordinal))
+            {
+                if (!stored)
+                {
+                    // The first real observation of an item the link pass did not see, equal to the assumed default: recorded,
+                    // so an older snapshot (the daily discovery's) can never stand in for it (r50). Not a change: never exported.
+                    ObservedFields.Put(tx, e.UserId, e.ItemId, field, value, PlayedProvenance.NonExportable, e.At);
+                    return;
+                }
+                if (reobserve)
+                {
+                    // The same value, but another operation stored it: a new observation identity, never exported.
+                    ObservedFields.Put(tx, e.UserId, e.ItemId, field, value, PlayedProvenance.NonExportable, e.At);
+                }
+                return;
+            }
             var provenance = ProvenanceRules.Classify(atLink: false, e.Reason, own, blocked);
             var action = !seen || own || scope == null || !ProvenanceRules.Exportable(provenance) ? null : eligible(previous, value);
-            ObservedFields.Put(tx, e.UserId, e.ItemId, field, value, action == null ? PlayedProvenance.NonExportable : provenance, e.At);
+            var obsTick = ObservedFields.Put(tx, e.UserId, e.ItemId, field, value, action == null ? PlayedProvenance.NonExportable : provenance, e.At);
             if (action == null)
             {
                 return; // a first sighting is not a change; ours, ineligible and non-exportable changes are only observed
@@ -235,7 +273,33 @@ namespace MovieParadise.Sync.Engine
             {
                 payload[kv.Key] = kv.Value;
             }
-            Actions.Record(tx, s, kind, e.ItemId, e.At, Json(payload), provenance, e.At, watch: kind == ActionKinds.Played);
+            Actions.Record(tx, s, kind, e.ItemId, e.At, Json(payload), provenance, e.At, watch: kind == ActionKinds.Played, obsTick: obsTick);
+        }
+
+        /// <summary>
+        /// Records the item; one the engine never saw (a copy added to the server) wakes the titles its ids name, so the
+        /// server application reaches it without waiting for an MP change (r48). True when the item was new.
+        /// </summary>
+        internal static bool Discovered(ISqlTransaction tx, Scope scope, ServerItemView item, DateTimeOffset at)
+        {
+            if (!ServerItems.PutIsNew(tx, Record(item), at))
+            {
+                return false;
+            }
+            var type = item.Kind == ServerItemKind.Movie ? "movie" : "show";
+            var ids = item.Kind == ServerItemKind.Episode ? item.SeriesIds : item.Ids;
+            foreach (var (provider, value) in new[] { ("tmdb", ids.Tmdb?.ToString(CultureInfo.InvariantCulture)), ("imdb", ids.Imdb), ("tvdb", ids.Tvdb?.ToString(CultureInfo.InvariantCulture)) })
+            {
+                if (value == null)
+                {
+                    continue;
+                }
+                foreach (var media in Replica.TitlesBy(tx, scope, provider, value, type))
+                {
+                    ApplyDirty.Mark(tx, scope, media, at);
+                }
+            }
+            return true;
         }
 
         internal static bool IsMulti(ServerItemView item) =>

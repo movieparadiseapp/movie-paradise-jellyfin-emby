@@ -16,6 +16,13 @@ internal sealed class FakeHandler : HttpMessageHandler
         return this;
     }
 
+    /// <summary>The next request is answered by <paramref name="answer"/> (an answer that depends on the request).</summary>
+    public FakeHandler Then(Func<HttpRequestMessage, HttpResponseMessage> answer)
+    {
+        _answers.Enqueue((answer, null, null));
+        return this;
+    }
+
     public FakeHandler ThenThrow()
     {
         _answers.Enqueue((_ => throw new HttpRequestException("connection reset"), null, null));

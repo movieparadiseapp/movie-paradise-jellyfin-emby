@@ -126,6 +126,12 @@ namespace MovieParadise.Sync.Engine
                     if (Actions.RecordItemOutcome(tx, id, 0, "processed", null, true, false, _now()) && play != null)
                     {
                         Plays.Transition(tx, _scope, play.Id, CompletionState.Attempted, CompletionState.Processed, _now());
+                        // Our watch is not in the replica until a traversal begun after now covers it (C4b v4, r43 #3).
+                        var action = play.ActionId == null ? null : Actions.Get(tx, _scope, play.ActionId);
+                        if (action?.TargetKey != null && action.Watch)
+                        {
+                            FieldAcks.Record(tx, _scope, action.TargetKey, "watched", null);
+                        }
                     }
                     Outbox.Finish(tx, id, Outbox.Done, "processed", null);
                     return;
@@ -257,6 +263,13 @@ namespace MovieParadise.Sync.Engine
                 // observation already replaced this one (r38: a refusal never resurrects an obsolete intent).
                 var stale = Actions.NewerForItem(tx, _scope, action.ItemId, action.ObservedAt, action.Id, action.Kind)
                     || Actions.NewerForTarget(tx, _scope, action.Kind, key, action.ObservedAt, action.Id);
+                if (action.Kind == ActionKinds.Favorite || action.Kind == ActionKinds.Rating)
+                {
+                    // It lost a reconciliation, or the observation it was made from is no longer the item's latest (a later
+                    // observation of any kind, our own application included): never requeued (C4b v6: identity, not value).
+                    stale = stale || action.Lost
+                        || (action.ObsTick != 0 && action.ObsTick != ObservedFields.TickOf(tx, _scope.ServerUser, action.ItemId, action.Kind));
+                }
                 if (action.Kind == ActionKinds.Unplayed)
                 {
                     // Any watch of this item or of the same canonical target (another copy), by observation order (r39).
@@ -265,7 +278,8 @@ namespace MovieParadise.Sync.Engine
                 }
                 if (!stale)
                 {
-                    Actions.Record(tx, _scope, action.Kind, action.ItemId, action.ObservedAt, action.Payload, action.Provenance, _now());
+                    Actions.Record(tx, _scope, action.Kind, action.ItemId, action.ObservedAt, action.Payload, action.Provenance, _now(),
+                        watch: action.Watch, obsTick: action.ObsTick);
                     FieldAcks.Record(tx, _scope, key, OutboundPlanner.HoldField(action.Kind), null);
                 }
                 return;
@@ -284,15 +298,17 @@ namespace MovieParadise.Sync.Engine
                 case ActionKinds.Favorite:
                 {
                     var v = p.GetProperty("value").GetBoolean();
-                    FieldAcks.Record(tx, _scope, key, action.Kind, v ? "1" : "0");
-                    Baselines.Put(tx, _scope, key, action.Kind, new FieldBaseline<bool>(v, v));
+                    var ackTick = FieldAcks.Record(tx, _scope, key, action.Kind, v ? "1" : "0");
+                    TargetExports.Record(tx, _scope, key, action.Kind, v ? "1" : "0", action.ObservedAt, ackTick);
+                    Baselines.Put(tx, _scope, action.BaselineKey ?? "item:" + action.ItemId, action.Kind, new FieldBaseline<bool>(v, v), key);
                     break;
                 }
                 case ActionKinds.Rating:
                 {
                     var v = p.GetProperty("value").GetDouble();
-                    FieldAcks.Record(tx, _scope, key, action.Kind, v.ToString("R", CultureInfo.InvariantCulture));
-                    Baselines.Put(tx, _scope, key, action.Kind, new FieldBaseline<double?>(v, v));
+                    var ackTick = FieldAcks.Record(tx, _scope, key, action.Kind, v.ToString("R", CultureInfo.InvariantCulture));
+                    TargetExports.Record(tx, _scope, key, action.Kind, v.ToString("R", CultureInfo.InvariantCulture), action.ObservedAt, ackTick);
+                    Baselines.Put(tx, _scope, action.BaselineKey ?? "item:" + action.ItemId, action.Kind, new FieldBaseline<double?>(v, v), key);
                     break;
                 }
                 case ActionKinds.Played:

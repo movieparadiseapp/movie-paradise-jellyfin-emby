@@ -40,6 +40,9 @@ namespace MovieParadise.Sync.Engine
         /// <summary>A scrobble stop older than this goes by history instead (the scrobble admits fresh stops only).</summary>
         public static readonly TimeSpan ScrobbleFreshness = TimeSpan.FromHours(12);
 
+        /// <summary>How soon an action whose item's key change waits for recovery is looked at again.</summary>
+        private static readonly TimeSpan KeyChangeWait = TimeSpan.FromMinutes(1);
+
         private readonly ISqlDatabase _db;
         private readonly Scope _scope;
         private readonly IdentityResolver _resolver;
@@ -64,6 +67,7 @@ namespace MovieParadise.Sync.Engine
         {
             public ActionRecord Action = null!;
             public Resolution Target = null!;
+            public string? BaselineKey;
             public string Path = "";
             public string ItemJson = "";
             public long Cost;
@@ -130,7 +134,10 @@ namespace MovieParadise.Sync.Engine
                     // A watch of the same canonical target observed after this unwatch, waiting in this very batch (r39).
                     var laterWatch = a.Kind == ActionKinds.Unplayed && ordered.Any(o => o.Item1.Watch
                         && (o.Item1.ObservedAt > a.ObservedAt || (o.Item1.ObservedAt == a.ObservedAt && o.Item1.CreatedAt > a.CreatedAt)));
-                    var r = laterWatch ? Drop(a) : DecideField(a, t);
+                    var baselineKey = laterWatch ? null : await BaselineKeyAsync(a.ItemId, TargetKey(t), ct).ConfigureAwait(false);
+                    var r = laterWatch ? Drop(a)
+                        : baselineKey == null ? new FieldPlan { Wait = _now() + KeyChangeWait } // the item's key change waits for recovery (r51)
+                        : DecideField(a, t, baselineKey);
                     if (r.Wait != null)
                     {
                         Later(r.Wait.Value);
@@ -327,7 +334,19 @@ namespace MovieParadise.Sync.Engine
             return new FieldPlan();
         }
 
-        private FieldPlan DecideField(ActionRecord a, Resolution target)
+        /// <summary>
+        /// The server item key whose reconciliation pair an action reads and moves (C4b v4): the item, or on Emby its shared
+        /// user-data group (copies with the same provider ids share every user-data field), as the applier names it
+        /// (ItemKeys.For: the current group, carrying the target's pairs when the group changed, r50); null while that change
+        /// waits for an outstanding application of the previous key (r51).
+        /// </summary>
+        internal async Task<string?> BaselineKeyAsync(string itemId, string targetKey, CancellationToken ct)
+        {
+            var group = await _host.SharedGroupAsync(itemId, ct).ConfigureAwait(false);
+            return In(tx => ItemKeys.For(tx, _scope, group.Contains(itemId) ? group : group.Concat(new[] { itemId }).ToList(), targetKey));
+        }
+
+        private FieldPlan DecideField(ActionRecord a, Resolution target, string baselineKey)
         {
             var p = Payload(a);
             var type = p.GetProperty("type").GetString();
@@ -336,6 +355,12 @@ namespace MovieParadise.Sync.Engine
             if (a.Kind == ActionKinds.Unplayed && !StillUnplayed(a, key))
             {
                 return Drop(a); // a watch of the same title or episode (any copy) came after it
+            }
+            var pendingField = a.Kind == ActionKinds.Played || a.Kind == ActionKinds.Unplayed ? "played" : a.Kind;
+            if (In(tx => PendingApplications.Exists(tx, _scope, a.ItemId, pendingField)))
+            {
+                // Our application of this field is outstanding: its pair is not known until it is finalized or recovered (r48).
+                return new FieldPlan { Wait = _now().AddMinutes(1) };
             }
             if (a.Kind == ActionKinds.Favorite || a.Kind == ActionKinds.Rating)
             {
@@ -402,7 +427,14 @@ namespace MovieParadise.Sync.Engine
                     return Item(a, target, "v1/sync/watched/remove", Json(item), plays.Count);
                 }
             }
-            // Favorites and ratings: reconciled against the last reconciled values.
+            // Favorites and ratings: decided on the item's CURRENT observation (C4b v5/v6). An action is current only while the
+            // exact observation it was made from is still the item's latest (identity, never value: a thumbs-up storing an
+            // equal value is a different observation), and never once it lost a reconciliation.
+            if (Superseded(a))
+            {
+                return Drop(a);
+            }
+            // Reconciled against the last reconciled values.
             if (!view.InLibrary)
             {
                 ToReview(a, "not_in_library"); // a favorite or rating never tracks a title
@@ -415,20 +447,20 @@ namespace MovieParadise.Sync.Engine
                 var mp = ack.Uncovered ? ack.Value == "1" : view.Favorite;
                 var baseline = In(tx =>
                 {
-                    var b = Baselines.Get<bool>(tx, _scope, key, a.Kind);
+                    var b = Baselines.Get<bool>(tx, _scope, baselineKey, a.Kind, key);
                     // A first reconciliation compares with both sides as they were when it was first planned (r38).
-                    return b.Known ? b : Snapshots.GetOrPut(tx, _scope, key, a.Kind, new FieldBaseline<bool>(mp, Previous(p) == "1"));
+                    return b.Known ? b : Snapshots.GetOrPut(tx, _scope, baselineKey, a.Kind, new FieldBaseline<bool>(mp, Previous(p) == "1"));
                 });
-                var d = FieldReconciler.Decide(baseline, mp, server, switches.MpToServer, serverToMp: true);
+                var d = WithProvenance(FieldReconciler.Decide(baseline, mp, server, switches.MpToServer, serverToMp: true), a, key, mp ? "1" : "0", server);
                 if (d.Action != FieldAction.WriteToMp)
                 {
-                    return Settle(a, key, d.Action, d.DiscardedServerChange, tx => Baselines.Put(tx, _scope, key, a.Kind, d.Next));
+                    return Settle(a, key, d.Action, d.DiscardedServerChange, tx => Baselines.Put(tx, _scope, baselineKey, a.Kind, d.Next, key));
                 }
                 var body = Json(new Dictionary<string, object?>
                 {
                     ["type"] = type, ["ref"] = target.Ref, ["if_current"] = new Dictionary<string, object?> { ["favorite"] = d.IfCurrent },
                 });
-                return Item(a, target, d.Value ? "v1/sync/favorites" : "v1/sync/favorites/remove", body, 1);
+                return Item(a, target, d.Value ? "v1/sync/favorites" : "v1/sync/favorites/remove", body, 1, baselineKey);
             }
             else
             {
@@ -438,19 +470,20 @@ namespace MovieParadise.Sync.Engine
                     : target.EpisodeRef == null ? view.Rating : view.EpisodeRating(target.EpisodeMpId);
                 var baseline = In(tx =>
                 {
-                    var b = Baselines.Get<double?>(tx, _scope, key, a.Kind);
+                    var b = Baselines.Get<double?>(tx, _scope, baselineKey, a.Kind, key);
                     if (b.Known)
                     {
                         return b;
                     }
                     var prev = Previous(p);
-                    return Snapshots.GetOrPut(tx, _scope, key, a.Kind,
+                    return Snapshots.GetOrPut(tx, _scope, baselineKey, a.Kind,
                         new FieldBaseline<double?>(mp, prev == null ? (double?)null : double.Parse(prev, CultureInfo.InvariantCulture)));
                 });
-                var d = FieldReconciler.Decide<double?>(baseline, mp, server, switches.MpToServer, serverToMp: true);
+                var d = WithProvenance(FieldReconciler.Decide<double?>(baseline, mp, server, switches.MpToServer, serverToMp: true), a, key,
+                    mp?.ToString("R", CultureInfo.InvariantCulture), (double?)server);
                 if (d.Action != FieldAction.WriteToMp)
                 {
-                    return Settle(a, key, d.Action, d.DiscardedServerChange, tx => Baselines.Put(tx, _scope, key, a.Kind, d.Next));
+                    return Settle(a, key, d.Action, d.DiscardedServerChange, tx => Baselines.Put(tx, _scope, baselineKey, a.Kind, d.Next, key));
                 }
                 var item = new Dictionary<string, object?>
                 {
@@ -461,8 +494,45 @@ namespace MovieParadise.Sync.Engine
                 {
                     item["episode_ref"] = target.EpisodeRef;
                 }
-                return Item(a, target, "v1/sync/ratings", Json(item), 1);
+                return Item(a, target, "v1/sync/ratings", Json(item), 1, baselineKey);
             }
+        }
+
+        /// <summary>
+        /// Both sides changed and MP won, but MP's value is our own export of a server observation OLDER than this item's
+        /// current change (C4b v5): that MP change was the server's earlier edit coming back, so this newer local change
+        /// wins and goes to MP, guarded by MP's value. Any other decision stands.
+        /// </summary>
+        private FieldDecision<T> WithProvenance<T>(FieldDecision<T> d, ActionRecord a, string targetKey, string? mpEncoded, T server)
+        {
+            if (!d.DiscardedServerChange)
+            {
+                return d;
+            }
+            var ours = In(tx =>
+            {
+                var export = TargetExports.Get(tx, _scope, targetKey, a.Kind);
+                var changedAt = ObservedFields.ObservedAt(tx, _scope.ServerUser, a.ItemId, a.Kind);
+                return export.Known && export.Value == mpEncoded && changedAt != null && export.SourceObservedAt < changedAt.Value;
+            });
+            if (!ours)
+            {
+                return d;
+            }
+            var mpNow = d.Next.Mp; // the MP value the decision saw (MP won: its Next is (mp, mp))
+            return new FieldDecision<T>(FieldAction.WriteToMp, server, mpNow, false, new FieldBaseline<T>(server, server));
+        }
+
+        /// <summary>Lost a reconciliation, or no longer made from the item's latest observation of its field.</summary>
+        internal bool Superseded(ActionRecord a) =>
+            a.Lost || (a.ObsTick != 0 && a.ObsTick != In(tx => ObservedFields.TickOf(tx, _scope.ServerUser, a.ItemId, a.Kind)));
+
+        /// <summary>The action's recorded value as observed_fields encodes it ("1"/"0" for a favorite, the rating's "R" form).</summary>
+        internal static string? Encoded(ActionRecord a)
+        {
+            var v = Payload(a).GetProperty("value");
+            return a.Kind == ActionKinds.Favorite ? (v.GetBoolean() ? "1" : "0")
+                : v.ValueKind == JsonValueKind.Number ? v.GetDouble().ToString("R", CultureInfo.InvariantCulture) : null;
         }
 
         /// <summary>A field decision that sends nothing: None records the baseline; WriteToServer is C4b's (MP's value wins).</summary>
@@ -476,6 +546,8 @@ namespace MovieParadise.Sync.Engine
                 }
                 if (discarded)
                 {
+                    // MP won: every unsettled proposal of this field on this item lost, the frozen ones included (C4b v6).
+                    Actions.MarkLost(tx, _scope, a.ItemId, a.Kind);
                     Conflicts.Add(tx, _scope, key, "discarded_server_change", Json(new Dictionary<string, object?> { ["v"] = 1, ["field"] = a.Kind, ["payload"] = a.Payload }), _now());
                 }
                 Actions.Finish(tx, _scope, a.Id, action == FieldAction.None ? Actions.Done : Actions.Dropped, _now());
@@ -483,8 +555,8 @@ namespace MovieParadise.Sync.Engine
             return new FieldPlan();
         }
 
-        private static FieldPlan Item(ActionRecord a, Resolution target, string path, string itemJson, long cost) =>
-            new FieldPlan { Ready = new Ready { Action = a, Target = target, Path = path, ItemJson = itemJson, Cost = cost } };
+        private static FieldPlan Item(ActionRecord a, Resolution target, string path, string itemJson, long cost, string? baselineKey = null) =>
+            new FieldPlan { Ready = new Ready { Action = a, Target = target, Path = path, ItemJson = itemJson, Cost = cost, BaselineKey = baselineKey } };
 
         private void ToReview(ActionRecord a, string reason) => In(tx =>
         {
@@ -510,7 +582,7 @@ namespace MovieParadise.Sync.Engine
                 {
                     foreach (var r in c)
                     {
-                        Map(tx, r.Action, r.Target);
+                        Map(tx, r.Action, r.Target, r.BaselineKey);
                     }
                     Actions.Freeze(tx, _scope, link.Generation, path, req, c.Sum(r => r.Cost), c.Select(r => r.Action.Id).ToList(), _now(),
                         c.Select(r => r.Cost).ToList());
@@ -542,10 +614,10 @@ namespace MovieParadise.Sync.Engine
                 : _resolver.TitleAsync(hold, link, type == "show" ? "show" : "movie", ids, ct);
         }
 
-        private void Map(ISqlTransaction tx, ActionRecord a, Resolution t)
+        private void Map(ISqlTransaction tx, ActionRecord a, Resolution t, string? baselineKey = null)
         {
             var gen = Mappings.Put(tx, _scope, a.ItemId, t.Ref, t.EpisodeRef, "mapped", _now());
-            if (!Actions.Map(tx, _scope, a.Id, t.Ref!, t.EpisodeRef, gen, _now(), TargetKey(t)))
+            if (!Actions.Map(tx, _scope, a.Id, t.Ref!, t.EpisodeRef, gen, _now(), TargetKey(t), baselineKey ?? "item:" + a.ItemId))
             {
                 throw new FreezeRefusedException();
             }
