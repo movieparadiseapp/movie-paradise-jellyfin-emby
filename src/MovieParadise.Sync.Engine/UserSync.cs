@@ -100,9 +100,11 @@ namespace MovieParadise.Sync.Engine
                     }
                     // Interrupted server applications are resolved before EITHER direction decides anything (r48).
                     await parts.Applier.RecoverAsync(hold, ct).ConfigureAwait(false);
-                    if (usable)
+                    var reporting = _switches().ServerToMp;
+                    if (usable && reporting)
                     {
-                        // Outbound reconciliation reads the replica: only once a complete one exists.
+                        // Outbound reconciliation reads the replica: only once a complete one exists. Off = incoming only (J1a #1):
+                        // nothing is planned or sent; frozen requests wait and are revalidated when it is on again.
                         var planned = await parts.Planner.PlanAsync(hold, link, ct).ConfigureAwait(false);
                         if (planned != null)
                         {
@@ -113,6 +115,9 @@ namespace MovieParadise.Sync.Engine
                         {
                             next = Min(next, due.Value);
                         }
+                    }
+                    if (usable)
+                    {
                         // Movie Paradise -> server (C4b), from the replica's complete title states.
                         var applied = await parts.Applier.ApplyAsync(hold, link, ct).ConfigureAwait(false);
                         if (applied != null)
@@ -120,7 +125,14 @@ namespace MovieParadise.Sync.Engine
                             next = Min(next, applied.Value);
                         }
                     }
-                    await parts.Live.DrainAsync(hold, ct).ConfigureAwait(false);
+                    if (reporting)
+                    {
+                        await parts.Live.DrainAsync(hold, ct).ConfigureAwait(false);
+                    }
+                    else
+                    {
+                        parts.Live.Discard();
+                    }
                     // Never sooner than a second from now: a pass that found nothing sendable never spins.
                     return next < _now().AddSeconds(1) ? _now().AddSeconds(1) : next;
                 }
@@ -163,7 +175,7 @@ namespace MovieParadise.Sync.Engine
                 Pacer = pacer,
                 Feed = new FeedFollower(_db, scope, sender, pacer, _now),
                 Planner = new OutboundPlanner(_db, scope, resolver, _host, _playerId, _switches, _now),
-                Runner = new OutboxRunner(_db, scope, sender, pacer, _host, _now),
+                Runner = new OutboxRunner(_db, scope, sender, pacer, _host, _now, resolver, _switches),
                 Live = new LiveScrobbler(_db, scope, sender, resolver, pacer, _host, _playerId, _now),
                 Applier = new ServerApplier(_db, scope, _host, sender, resolver, pacer, _applySwitches, _now),
             };

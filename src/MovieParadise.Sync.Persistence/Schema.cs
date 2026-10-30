@@ -349,6 +349,21 @@ CREATE TABLE apply_sweep (
     PRIMARY KEY (server_user, account)
 );
 ",
+            // 4: Phase J1a: per-user settings, observed changes, durable action order, send state.
+            @"
+CREATE TABLE user_settings (
+    server_user     TEXT PRIMARY KEY,
+    json            TEXT NOT NULL,
+    updated_at      INTEGER NOT NULL
+);
+ALTER TABLE observed_fields ADD COLUMN change_tick INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE observed_fields ADD COLUMN change_value TEXT;
+ALTER TABLE actions ADD COLUMN seq INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE outbox ADD COLUMN dispatching INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE outbox ADD COLUMN unknown INTEGER NOT NULL DEFAULT 0;
+CREATE INDEX observed_changes ON observed_fields (server_user, field, change_tick);
+CREATE INDEX actions_watch_order ON actions (server_user, account, watch, seq);
+",
         };
 
         public static int LatestVersion => Migrations.Length;

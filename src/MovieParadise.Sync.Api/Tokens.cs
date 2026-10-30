@@ -15,6 +15,11 @@ namespace MovieParadise.Sync.Api
         RefreshInFlight,
         /// <summary>The connection cannot continue: the person links again (a new device code).</summary>
         NeedsRelink,
+        /// <summary>
+        /// The person unlinked this server (J1a): the tokens are gone from the connection, nothing is journaled as exportable
+        /// and nothing is sent until they link again.
+        /// </summary>
+        Unlinked,
     }
 
     /// <summary>The stored state of one connection: tokens live here only (never in configuration, logs or diagnostics).</summary>

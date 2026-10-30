@@ -137,13 +137,7 @@ namespace MovieParadise.Sync.Persistence
                 {
                     tx.Execute("DELETE FROM " + table + " WHERE server_user = $1 AND account = $2", serverUser, old);
                 }
-                retired = tx.Execute("UPDATE outbox SET state = $3, last_outcome = $4 WHERE server_user = $1 AND account = $2 AND state = $5",
-                    serverUser, old, Outbox.Retired, OutcomeJson("retired", "account_changed"), Outbox.Pending);
-                tx.Execute("UPDATE actions SET state = $3, updated_at = $4 WHERE server_user = $1 AND account = $2 AND state IN ($5, $6, $7)",
-                    serverUser, old, Actions.Retired, Time.ToMs(now), Actions.Pending, Actions.Mapped, Actions.Frozen);
-                tx.Execute("UPDATE plays SET state = $3, updated_at = $4 WHERE server_user = $1 AND account = $2 AND state IN ($5, $6)",
-                    serverUser, old, CompletionState.Review.ToString(), Time.ToMs(now),
-                    CompletionState.NotAttempted.ToString(), CompletionState.Attempted.ToString());
+                retired = RetireOutbound(tx, serverUser, old, now, "account_changed");
             }
             tx.Execute(@"INSERT INTO connections (server_user, account, family, generation, state, access_token, access_expires, refresh_token, scope, username)
                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
@@ -154,6 +148,37 @@ namespace MovieParadise.Sync.Persistence
                 next.RefreshToken, next.Scope, next.Username);
             next.Generation = generation;
             return new LinkResult(generation, changed, retired);
+        }
+
+        /// <summary>
+        /// Unlinks the server user (J1a #2): the account's unfinished outbound work is retired exactly like an account change
+        /// (open actions, pending requests, attempted plays to review), and the connection becomes Unlinked with its tokens
+        /// wiped (the caller keeps them only as a release obligation). The replica, the pairs and the classification stay, for
+        /// a relink of the same account. Returns how many requests were retired.
+        /// </summary>
+        public static int Unlink(ISqlTransaction tx, string serverUser, DateTimeOffset now)
+        {
+            var prev = SqlConnectionStore.Load(tx, serverUser);
+            if (prev == null)
+            {
+                return 0;
+            }
+            var retired = RetireOutbound(tx, serverUser, prev.Account, now, "unlinked");
+            tx.Execute("UPDATE connections SET state = $2, access_token = '', refresh_token = '' WHERE server_user = $1",
+                serverUser, ConnectionState.Unlinked.ToString());
+            return retired;
+        }
+
+        private static int RetireOutbound(ISqlTransaction tx, string serverUser, long account, DateTimeOffset now, string reason)
+        {
+            var retired = tx.Execute("UPDATE outbox SET state = $3, last_outcome = $4 WHERE server_user = $1 AND account = $2 AND state = $5",
+                serverUser, account, Outbox.Retired, OutcomeJson("retired", reason), Outbox.Pending);
+            tx.Execute("UPDATE actions SET state = $3, updated_at = $4 WHERE server_user = $1 AND account = $2 AND state IN ($5, $6, $7)",
+                serverUser, account, Actions.Retired, Time.ToMs(now), Actions.Pending, Actions.Mapped, Actions.Frozen);
+            tx.Execute("UPDATE plays SET state = $3, updated_at = $4 WHERE server_user = $1 AND account = $2 AND state IN ($5, $6)",
+                serverUser, account, CompletionState.Review.ToString(), Time.ToMs(now),
+                CompletionState.NotAttempted.ToString(), CompletionState.Attempted.ToString());
+            return retired;
         }
 
         internal static string OutcomeJson(string kind, string? code) =>
@@ -204,6 +229,12 @@ namespace MovieParadise.Sync.Persistence
         /// <summary>The proposal lost a reconciliation (MP won): never planned or requeued again.</summary>
         public bool Lost { get; set; }
 
+        /// <summary>
+        /// The action's place in the journal's one tick sequence (J1a, r56: observations and actions share it), so order is
+        /// durable across restarts and never decided by timestamps alone.
+        /// </summary>
+        public long Seq { get; set; }
+
         public DateTimeOffset CreatedAt { get; set; }
 
         public string Id { get; set; } = "";
@@ -240,12 +271,13 @@ namespace MovieParadise.Sync.Persistence
         public const string Retired = "retired";
 
         public static string Record(ISqlTransaction tx, Scope s, string kind, string itemId, DateTimeOffset observedAt, string payload,
-            PlayedProvenance provenance, DateTimeOffset now, string? playId = null, bool watch = false, long obsTick = 0)
+            PlayedProvenance provenance, DateTimeOffset now, string? playId = null, bool watch = false, long obsTick = 0, long? seq = null)
         {
             var id = Guid.NewGuid().ToString("N");
-            tx.Execute(@"INSERT INTO actions (id, server_user, account, kind, item_id, observed_at, payload, provenance, state, created_at, updated_at, play_id, watch, obs_tick)
-                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $10, $11, $12, $13)",
-                id, s.ServerUser, s.Account, kind, itemId, Time.ToMs(observedAt), payload, provenance.ToString(), Pending, Time.ToMs(now), playId, watch ? 1L : 0L, obsTick);
+            tx.Execute(@"INSERT INTO actions (id, server_user, account, kind, item_id, observed_at, payload, provenance, state, created_at, updated_at, play_id, watch, obs_tick, seq)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $10, $11, $12, $13, $14)",
+                id, s.ServerUser, s.Account, kind, itemId, Time.ToMs(observedAt), payload, provenance.ToString(), Pending, Time.ToMs(now), playId, watch ? 1L : 0L, obsTick,
+                seq ?? Ticks.Next(tx));
             return id;
         }
 
@@ -309,6 +341,21 @@ namespace MovieParadise.Sync.Persistence
             tx.Query(@"SELECT 1 FROM actions WHERE server_user = $1 AND account = $2 AND watch = 1 AND (item_id = $3 OR target_key = $4)
                 AND id <> $5 AND state NOT IN ($6, $7) AND observed_at > $8 LIMIT 1",
                 s.ServerUser, s.Account, itemId, targetKey, exceptId, Dropped, Retired, Time.ToMs(after)).Count > 0;
+
+        /// <summary>
+        /// The watch-flagged actions recorded after <paramref name="afterSeq"/> (any state but dropped or retired), as (item,
+        /// canonical target once mapped): the evidence the unwatch classifier weighs (J1a).
+        /// </summary>
+        public static IReadOnlyList<(string ItemId, string? TargetKey)> WatchesAfter(ISqlTransaction tx, Scope s, long afterSeq, string exceptId)
+        {
+            var list = new List<(string, string?)>();
+            foreach (var r in tx.Query(@"SELECT item_id, target_key FROM actions WHERE server_user = $1 AND account = $2 AND watch = 1 AND id <> $3
+                AND state NOT IN ($4, $5) AND seq > $6 ORDER BY seq", s.ServerUser, s.Account, exceptId, Dropped, Retired, afterSeq))
+            {
+                list.Add((r.Text(0)!, r.Text(1)));
+            }
+            return list;
+        }
 
         public static ActionRecord? Get(ISqlTransaction tx, Scope s, string id)
         {
@@ -434,7 +481,7 @@ namespace MovieParadise.Sync.Persistence
             return new RequestItemsSummary(total, open, accepted, total - open - accepted);
         }
 
-        private const string Select = "SELECT id, kind, item_id, observed_at, payload, provenance, state, mp_ref, episode_ref, mapping_gen, play_id, created_at, target_key, watch, baseline_key, obs_tick, lost FROM actions";
+        private const string Select = "SELECT id, kind, item_id, observed_at, payload, provenance, state, mp_ref, episode_ref, mapping_gen, play_id, created_at, target_key, watch, baseline_key, obs_tick, lost, seq FROM actions";
 
         private static ActionRecord Read(SqlRow r) => new ActionRecord
         {
@@ -442,7 +489,7 @@ namespace MovieParadise.Sync.Persistence
             Provenance = (PlayedProvenance)Enum.Parse(typeof(PlayedProvenance), r.Text(5)!), State = r.Text(6)!,
             MpRef = r.Text(7), EpisodeRef = r.Text(8), MappingGeneration = r.Long(9), PlayId = r.Text(10),
             CreatedAt = Time.FromMs(r.Long(11)!.Value), TargetKey = r.Text(12), Watch = r.Long(13) == 1, BaselineKey = r.Text(14),
-            ObsTick = r.Long(15)!.Value, Lost = r.Long(16) == 1,
+            ObsTick = r.Long(15)!.Value, Lost = r.Long(16) == 1, Seq = r.Long(17)!.Value,
         };
     }
 
@@ -499,6 +546,12 @@ namespace MovieParadise.Sync.Persistence
 
         /// <summary>The last outcome as versioned JSON: {"v":1,"kind":...,"code":...}.</summary>
         public string? LastOutcome { get; }
+
+        /// <summary>A send began and its answer is not recorded yet (J1a: committed BEFORE the network).</summary>
+        public bool Dispatching { get; internal set; }
+
+        /// <summary>An earlier send may have run (a lost answer, a timeout, a 5xx, a crash mid-send): never cleared by a later refusal.</summary>
+        public bool Unknown { get; internal set; }
     }
 
     /// <summary>
@@ -548,7 +601,67 @@ namespace MovieParadise.Sync.Persistence
             tx.Execute("UPDATE outbox SET state = $2, last_outcome = $3 WHERE id = $1 AND state = $4",
                 id.ToString("N"), state, LinkTransition.OutcomeJson(outcomeKind, code), Pending) == 1;
 
-        private const string Select = "SELECT id, generation, kind, method, path, body, idem_key, item_cost, created_at, attempts, state, last_outcome, next_attempt_at FROM outbox";
+        /// <summary>Whether the stored request is still pending (r58: a decision already made about it ends every path to a send).</summary>
+        public static bool IsPending(ISqlTransaction tx, Guid id)
+        {
+            var rows = tx.Query("SELECT state FROM outbox WHERE id = $1", id.ToString("N"));
+            return rows.Count == 1 && rows[0].Text(0) == Pending;
+        }
+
+        /// <summary>A send begins (J1a, r54 #2): committed before the request leaves, so a crash mid-send is never "never sent".</summary>
+        public static void BeginDispatch(ISqlTransaction tx, Guid id) =>
+            tx.Execute("UPDATE outbox SET dispatching = 1 WHERE id = $1 AND state = $2", id.ToString("N"), Pending);
+
+        /// <summary>
+        /// The send's answer, recorded with its outcome: <paramref name="settled"/> (an authoritative answer: per-item results or
+        /// a stored receipt) clears the uncertainty; <paramref name="mayHaveRun"/> (lost, timeout, 5xx, in progress) sets it; a
+        /// definitive refusal before admission leaves an earlier uncertainty as it was.
+        /// </summary>
+        public static void EndDispatch(ISqlTransaction tx, Guid id, bool settled, bool mayHaveRun) =>
+            tx.Execute("UPDATE outbox SET dispatching = 0, unknown = CASE WHEN $2 = 1 THEN 0 WHEN $3 = 1 THEN 1 ELSE unknown END WHERE id = $1",
+                id.ToString("N"), settled ? 1L : 0L, mayHaveRun ? 1L : 0L);
+
+        /// <summary>Sends that never recorded their answer (the process stopped mid-send): their outcome is unknown.</summary>
+        public static int ResolveInterruptedDispatches(ISqlTransaction tx, Scope s) =>
+            tx.Execute("UPDATE outbox SET dispatching = 0, unknown = 1 WHERE server_user = $1 AND account = $2 AND dispatching = 1",
+                s.ServerUser, s.Account);
+
+        /// <summary>Holds a request back until <paramref name="nextAttemptAt"/> without counting an attempt.</summary>
+        public static void Defer(ISqlTransaction tx, Guid id, DateTimeOffset nextAttemptAt) =>
+            tx.Execute("UPDATE outbox SET next_attempt_at = $2 WHERE id = $1 AND state = $3", id.ToString("N"), Time.ToMs(nextAttemptAt), Pending);
+
+        /// <summary>
+        /// Retires a request none of whose open items can have run (J1a #3b), in the caller's transaction: final items stay
+        /// attached (their once-only effects kept); the open items of <paramref name="obsolete"/> actions end Dropped; every
+        /// other open item is detached from this request and its action goes back to Pending, to be frozen into a new request
+        /// under a new key (this key is never sent again). Returns the moved action ids.
+        /// </summary>
+        public static IReadOnlyList<string> RetireSuperseded(ISqlTransaction tx, Scope s, Guid id, ISet<string> obsolete, DateTimeOffset now)
+        {
+            var moved = new List<string>();
+            foreach (var (_, actionId, final) in Actions.ItemsOf(tx, id))
+            {
+                if (final)
+                {
+                    continue;
+                }
+                if (obsolete.Contains(actionId))
+                {
+                    tx.Execute("UPDATE actions SET state = $4, updated_at = $5 WHERE id = $1 AND server_user = $2 AND account = $3 AND state = $6",
+                        actionId, s.ServerUser, s.Account, Actions.Dropped, Time.ToMs(now), Actions.Frozen);
+                    continue;
+                }
+                tx.Execute("DELETE FROM request_items WHERE request_id = $1 AND action_id = $2 AND final = 0", id.ToString("N"), actionId);
+                tx.Execute("UPDATE actions SET state = $4, updated_at = $5 WHERE id = $1 AND server_user = $2 AND account = $3 AND state = $6",
+                    actionId, s.ServerUser, s.Account, Actions.Pending, Time.ToMs(now), Actions.Frozen);
+                moved.Add(actionId);
+            }
+            tx.Execute("UPDATE outbox SET state = $2, last_outcome = $3 WHERE id = $1 AND state = $4", id.ToString("N"), Retired,
+                JsonSerializer.Serialize(new Dictionary<string, object?> { ["v"] = 1, ["kind"] = "superseded", ["code"] = null, ["moved"] = moved }), Pending);
+            return moved;
+        }
+
+        private const string Select = "SELECT id, generation, kind, method, path, body, idem_key, item_cost, created_at, attempts, state, last_outcome, next_attempt_at, dispatching, unknown FROM outbox";
 
         private static IReadOnlyList<OutboxEntry> Read(IReadOnlyList<SqlRow> rows)
         {
@@ -559,7 +672,7 @@ namespace MovieParadise.Sync.Persistence
                     r.Long(1)!.Value, Time.FromMs(r.Long(8)!.Value));
                 list.Add(new OutboxEntry(req, r.Text(2)!, r.Long(7)!.Value, (int)r.Long(9)!.Value, r.Text(10)!, r.Text(11))
                 {
-                    NextAttemptAt = Time.FromMs(r.Long(12)!.Value),
+                    NextAttemptAt = Time.FromMs(r.Long(12)!.Value), Dispatching = r.Long(13) == 1, Unknown = r.Long(14) == 1,
                 });
             }
             return list;

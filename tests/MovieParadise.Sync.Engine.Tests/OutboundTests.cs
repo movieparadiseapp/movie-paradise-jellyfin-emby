@@ -436,9 +436,10 @@ public class OutboundTests : IDisposable
         _now = T0.AddMinutes(1);
         Play(Movie(), "s1", complete: true);
         await Plan(); // the completion is frozen beside it
-        _h.Then(HttpStatusCode.OK, Items(Item(0, "conflict", "state_changed"))).Then(HttpStatusCode.OK, Items(Item(0, "ok")));
+        _h.Then(HttpStatusCode.OK, Items(Item(0, "ok")));
         await Run();
-        Assert.Equal(new[] { "/v1/sync/watched/remove", "/v1/sync/history" }, _h.Seen.Select(x => x.Request.RequestUri!.AbsolutePath));
+        // J1a #3: the frozen removal never ran and is obsolete: retired before it is sent, never recreated.
+        Assert.Equal(new[] { "/v1/sync/history" }, _h.Seen.Select(x => x.Request.RequestUri!.AbsolutePath));
         Assert.DoesNotContain(In(tx => Actions.Open(tx, A, 10)), a => a.Kind == ActionKinds.Unplayed);
     }
 
@@ -629,9 +630,10 @@ public class OutboundTests : IDisposable
         _now = T0.AddMinutes(1);
         Save(SaveReason.TogglePlayed, new ServerUserData { Played = true, LastPlayedDate = T0.AddYears(-2) }, Movie("m1b"));
         await Plan(); // B's (older-dated) watch is frozen
-        _h.Then(HttpStatusCode.OK, Items(Item(0, "conflict", "state_changed"))).Then(HttpStatusCode.OK, Items(Item(0, "ok")));
+        _h.Then(HttpStatusCode.OK, Items(Item(0, "ok")));
         await Run();
-        Assert.Equal(new[] { "/v1/sync/watched/remove", "/v1/sync/history" }, _h.Seen.Select(x => x.Request.RequestUri!.AbsolutePath));
+        // J1a #3: B's watch is mapped to the same canonical target after A's unwatch: A's never-sent removal is retired.
+        Assert.Equal(new[] { "/v1/sync/history" }, _h.Seen.Select(x => x.Request.RequestUri!.AbsolutePath));
         Assert.DoesNotContain(In(tx => Actions.Open(tx, A, 10)), a => a.Kind == ActionKinds.Unplayed);
     }
 

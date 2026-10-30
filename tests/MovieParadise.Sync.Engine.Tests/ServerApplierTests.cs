@@ -21,6 +21,9 @@ internal sealed class FakeServer : IMediaServerHost
     public TraktGate Gate = TraktGate.Clear;
     public Intake? Intake;
     public bool CrashAfterCallback;
+
+    /// <summary>The host answers "nothing saved" (the item is no longer the user's to see): J1a #6.</summary>
+    public bool RefuseSaves;
     public Func<DateTimeOffset> Now = () => DateTimeOffset.UnixEpoch;
 
     public TraktGate TraktState(string userId) => Gate;
@@ -63,8 +66,12 @@ internal sealed class FakeServer : IMediaServerHost
 
     public bool IsPlaybackActive(string userId, IReadOnlyCollection<string> itemIds) => itemIds.Any(Playing.Contains);
 
-    public Task ApplyUserDataAsync(string userId, string itemId, UserDataChange change, CancellationToken ct)
+    public Task<bool> ApplyUserDataAsync(string userId, string itemId, UserDataChange change, CancellationToken ct)
     {
+        if (RefuseSaves)
+        {
+            return Task.FromResult(false);
+        }
         Saves.Add((itemId, change));
         foreach (var member in Groups.TryGetValue(itemId, out var g) ? g : new[] { itemId })
         {
@@ -92,7 +99,7 @@ internal sealed class FakeServer : IMediaServerHost
         {
             throw new IOException("the process stopped after the save");
         }
-        return Task.CompletedTask;
+        return Task.FromResult(true);
     }
 
     public Task<IReadOnlyList<string>?> PlaylistItemsAsync(string userId, string playlistId, CancellationToken ct) =>
@@ -1115,5 +1122,26 @@ public class ServerApplierTests : IDisposable
         Assert.Equal((9.0, 8.0), (sent.GetProperty("rating").GetDouble(), sent.GetProperty("if_current").GetProperty("rating").GetDouble()));
         await Apply();
         Assert.Equal(9, _server.Items["a"].UserData!.Rating);
+    }
+
+    // ---- J1a #6 ---------------------------------------------------------------------------------------------------
+
+    // A save the host could not make (the item no longer the user's): nothing finalized, applied once it can be.
+    [Fact]
+    public async Task ASaveTheHostCouldNotMakeIsNeverFinalized()
+    {
+        _server.Items["m1"] = Movie("m1", 550, new ServerUserData());
+        await Setup(Title(5, 550, Lib()));
+        await Apply();
+        Replicate(Title(5, 550, Lib(favorite: true)));
+        _server.RefuseSaves = true;
+        Assert.NotNull(await Apply());
+        Assert.False(_server.Items["m1"].UserData!.IsFavorite);
+        Assert.Empty(In(tx => PendingApplications.Older(tx, A, DateTimeOffset.MaxValue)));
+        Assert.False(In(tx => Baselines.Get<bool>(tx, A, "item:m1", ActionKinds.Favorite)).Server);
+        _server.RefuseSaves = false;
+        _now = T0.AddMinutes(2);
+        await Apply();
+        Assert.True(_server.Items["m1"].UserData!.IsFavorite);
     }
 }

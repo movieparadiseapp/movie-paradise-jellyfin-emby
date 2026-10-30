@@ -20,6 +20,12 @@ namespace MovieParadise.Sync.Engine
 
         /// <summary>Movie Paradise's values reach the server (C4b); decides who wins a field both sides changed.</summary>
         public bool MpToServer { get; set; } = true;
+
+        /// <summary>
+        /// The server reports to Movie Paradise (J1a #1). Off = incoming only: intake journals nothing exportable, nothing is
+        /// planned or sent, live scrobbles are dropped; frozen requests are held and revalidated when it is on again.
+        /// </summary>
+        public bool ServerToMp { get; set; } = true;
     }
 
     /// <summary>
@@ -42,6 +48,9 @@ namespace MovieParadise.Sync.Engine
 
         /// <summary>How soon an action whose item's key change waits for recovery is looked at again.</summary>
         private static readonly TimeSpan KeyChangeWait = TimeSpan.FromMinutes(1);
+
+        /// <summary>How soon an unwatch with unresolved newer evidence is classified again (J1a #3).</summary>
+        internal static readonly TimeSpan UnresolvedWait = TimeSpan.FromMinutes(5);
 
         private readonly ISqlDatabase _db;
         private readonly Scope _scope;
@@ -115,7 +124,8 @@ namespace MovieParadise.Sync.Engine
             }
             foreach (var group in resolved.GroupBy(x => (x.Action.Kind == ActionKinds.Unplayed ? ActionKinds.Played : x.Action.Kind, TargetKey(x.Target))))
             {
-                var ordered = group.OrderBy(x => x.Action.ObservedAt).ThenBy(x => x.Action.CreatedAt).ToList();
+                // In the journal's own order (r56: durable across restarts, never timestamps alone).
+                var ordered = group.OrderBy(x => x.Action.Seq).ToList();
                 var (newest, target) = ordered[ordered.Count - 1];
                 if (group.Key.Item1 != ActionKinds.Played)
                 {
@@ -132,10 +142,13 @@ namespace MovieParadise.Sync.Engine
                 foreach (var (a, t) in ordered)
                 {
                     // A watch of the same canonical target observed after this unwatch, waiting in this very batch (r39).
-                    var laterWatch = a.Kind == ActionKinds.Unplayed && ordered.Any(o => o.Item1.Watch
-                        && (o.Item1.ObservedAt > a.ObservedAt || (o.Item1.ObservedAt == a.ObservedAt && o.Item1.CreatedAt > a.CreatedAt)));
-                    var baselineKey = laterWatch ? null : await BaselineKeyAsync(a.ItemId, TargetKey(t), ct).ConfigureAwait(false);
-                    var r = laterWatch ? Drop(a)
+                    var laterWatch = a.Kind == ActionKinds.Unplayed && ordered.Any(o => o.Item1.Watch && o.Item1.Seq > a.Seq);
+                    var standing = a.Kind == ActionKinds.Unplayed && !laterWatch
+                        ? await StandingAsync(hold, link, a, t, ct).ConfigureAwait(false)
+                        : UnwatchStanding.Valid;
+                    var baselineKey = laterWatch || standing != UnwatchStanding.Valid ? null : await BaselineKeyAsync(a.ItemId, TargetKey(t), ct).ConfigureAwait(false);
+                    var r = laterWatch || standing == UnwatchStanding.Obsolete ? Drop(a)
+                        : standing == UnwatchStanding.Unresolved ? Unresolved(a)
                         : baselineKey == null ? new FieldPlan { Wait = _now() + KeyChangeWait } // the item's key change waits for recovery (r51)
                         : DecideField(a, t, baselineKey);
                     if (r.Wait != null)
@@ -301,7 +314,7 @@ namespace MovieParadise.Sync.Engine
                 In(tx => Actions.Finish(tx, _scope, a.Id, Actions.Dropped, _now()));
                 return new FieldTarget();
             }
-            if (a.Kind == ActionKinds.Unplayed && !StillUnplayed(a))
+            if (a.Kind == ActionKinds.Unplayed && In(tx => UnwatchClassifier.OwnItemWatchedAgain(tx, _scope, a)))
             {
                 In(tx => Actions.Finish(tx, _scope, a.Id, Actions.Dropped, _now()));
                 return new FieldTarget();
@@ -320,13 +333,31 @@ namespace MovieParadise.Sync.Engine
         }
 
         /// <summary>
-        /// An unplayed intent stands only while the server still shows the item unplayed and no WATCH was observed after
-        /// it, on this item or (once its target is known) any copy of the same canonical target, by observation order
-        /// (r38, r39): a played mark or a stop the API counts as a watch; an incomplete stop is not one.
+        /// Where an unplayed intent stands (J1a #3): the classifier on what was journaled after it. An episode whose evidence
+        /// is unresolved for want of the show's index gets the index built (paced) and is classified again.
         /// </summary>
-        private bool StillUnplayed(ActionRecord a, string? targetKey = null) => In(tx =>
-            ObservedFields.Get(tx, _scope.ServerUser, a.ItemId, "played").Value == "0"
-            && !Actions.NewerWatch(tx, _scope, a.ItemId, targetKey, a.ObservedAt, a.Id));
+        private async Task<UnwatchStanding> StandingAsync(GateHold hold, LinkBinding link, ActionRecord a, Resolution t, CancellationToken ct)
+        {
+            var key = TargetKey(t);
+            var standing = In(tx => UnwatchClassifier.Classify(tx, _scope, a, key, _now()));
+            if (standing == UnwatchStanding.Unresolved && t.EpisodeRef != null)
+            {
+                await _resolver.IndexForAsync(hold, link, t.MpId, ct).ConfigureAwait(false);
+                standing = In(tx => UnwatchClassifier.Classify(tx, _scope, a, key, _now()));
+            }
+            return standing;
+        }
+
+        /// <summary>An unwatch whose newer evidence is not resolved yet waits (never discarded on doubt); after WaitLimit, review.</summary>
+        private FieldPlan Unresolved(ActionRecord a)
+        {
+            if (_now() - a.ObservedAt >= WaitLimit)
+            {
+                ToReview(a, "unwatch_unresolved");
+                return new FieldPlan();
+            }
+            return new FieldPlan { Wait = _now() + UnresolvedWait };
+        }
 
         private FieldPlan Drop(ActionRecord a)
         {
@@ -352,10 +383,6 @@ namespace MovieParadise.Sync.Engine
             var type = p.GetProperty("type").GetString();
             var switches = _switches();
             var key = TargetKey(target);
-            if (a.Kind == ActionKinds.Unplayed && !StillUnplayed(a, key))
-            {
-                return Drop(a); // a watch of the same title or episode (any copy) came after it
-            }
             var pendingField = a.Kind == ActionKinds.Played || a.Kind == ActionKinds.Unplayed ? "played" : a.Kind;
             if (In(tx => PendingApplications.Exists(tx, _scope, a.ItemId, pendingField)))
             {

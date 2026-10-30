@@ -314,15 +314,38 @@ namespace MovieParadise.Sync.Persistence
             tx.Execute(@"INSERT INTO observed_fields (server_user, item_id, field, value, provenance, observed_at, tick) VALUES ($1, $2, $3, $4, $5, $6, $7)
                 ON CONFLICT (server_user, item_id, field) DO NOTHING", serverUser, itemId, field, value, provenance.ToString(), Time.ToMs(at), Ticks.Next(tx)) == 1;
 
-        /// <summary>Records the field's latest observation; returns its journal tick (the observation's identity).</summary>
-        public static long Put(ISqlTransaction tx, string serverUser, string itemId, string field, string? value, PlayedProvenance provenance, DateTimeOffset at)
+        /// <summary>
+        /// Records the field's latest observation; returns its journal tick (the observation's identity). A
+        /// <paramref name="change"/> (a save that was not ours replaced a different observed value: J1a) is also kept as the
+        /// field's last change (its tick and value), which later observations of other kinds never overwrite.
+        /// </summary>
+        public static long Put(ISqlTransaction tx, string serverUser, string itemId, string field, string? value, PlayedProvenance provenance, DateTimeOffset at,
+            bool change = false)
         {
             var tick = Ticks.Next(tx);
-            tx.Execute(@"INSERT INTO observed_fields (server_user, item_id, field, value, provenance, observed_at, tick) VALUES ($1, $2, $3, $4, $5, $6, $7)
+            tx.Execute(@"INSERT INTO observed_fields (server_user, item_id, field, value, provenance, observed_at, tick, change_tick, change_value)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
                 ON CONFLICT (server_user, item_id, field) DO UPDATE SET value = excluded.value, provenance = excluded.provenance,
-                    observed_at = excluded.observed_at, tick = excluded.tick",
-                serverUser, itemId, field, value, provenance.ToString(), Time.ToMs(at), tick);
+                    observed_at = excluded.observed_at, tick = excluded.tick,
+                    change_tick = CASE WHEN $10 = 1 THEN excluded.change_tick ELSE observed_fields.change_tick END,
+                    change_value = CASE WHEN $10 = 1 THEN excluded.change_value ELSE observed_fields.change_value END",
+                serverUser, itemId, field, value, provenance.ToString(), Time.ToMs(at), tick, change ? tick : 0L, change ? value : null, change ? 1L : 0L);
             return tick;
+        }
+
+        /// <summary>
+        /// The items whose last CHANGE of a field (J1a: a save that was not ours replacing a different observed value; never a
+        /// first sighting, a baseline or our own projection) set it to <paramref name="value"/> after <paramref name="afterTick"/>.
+        /// </summary>
+        public static IReadOnlyList<string> ChangedAfter(ISqlTransaction tx, string serverUser, string field, string value, long afterTick)
+        {
+            var list = new List<string>();
+            foreach (var r in tx.Query(@"SELECT item_id FROM observed_fields WHERE server_user = $1 AND field = $2 AND change_value = $3 AND change_tick > $4
+                ORDER BY item_id", serverUser, field, value, afterTick))
+            {
+                list.Add(r.Text(0)!);
+            }
+            return list;
         }
 
         /// <summary>The journal tick of the field's last observation (0: never observed).</summary>

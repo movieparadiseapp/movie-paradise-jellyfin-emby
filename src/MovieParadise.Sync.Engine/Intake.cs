@@ -34,13 +34,31 @@ namespace MovieParadise.Sync.Engine
         private readonly ISqlDatabase _db;
         private readonly IMediaServerHost _host;
         private readonly Func<string, bool> _scrobbleAllowed;
+        private readonly HostProfile _profile;
 
         /// <param name="scrobbleAllowed">Whether the server user's token may scrobble now (Premium; from the capabilities read).</param>
-        public Intake(ISqlDatabase db, IMediaServerHost host, Func<string, bool> scrobbleAllowed)
+        /// <param name="profile">The host's scope, to read each user's settings through (J1a #1).</param>
+        public Intake(ISqlDatabase db, IMediaServerHost host, Func<string, bool> scrobbleAllowed, HostProfile? profile = null)
         {
             _db = db;
             _host = host;
             _scrobbleAllowed = scrobbleAllowed;
+            _profile = profile ?? new HostProfile();
+        }
+
+        /// <summary>
+        /// The intake state table (J1a #2): the account whose work this user's events become, or null to observe only (no
+        /// connection, Unlinked, or the user's server -> MP direction off). NeedsRelink and RefreshInFlight journal as linked:
+        /// a token's death is not a disconnect.
+        /// </summary>
+        private (ConnectionRecord? Conn, bool Export) Standing(ISqlTransaction tx, string userId)
+        {
+            var conn = SqlConnectionStore.Load(tx, userId);
+            if (conn == null || conn.State == ConnectionState.Unlinked)
+            {
+                return (null, false);
+            }
+            return (conn, UserSettings.Read(tx, userId, _profile).ServerToMp);
         }
 
         public void OnPlayback(PlaybackEvent e)
@@ -58,10 +76,10 @@ namespace MovieParadise.Sync.Engine
             var gate = _host.TraktState(e.UserId);
             using (var tx = _db.Begin())
             {
-                var conn = SqlConnectionStore.Load(tx, e.UserId);
-                if (conn == null || !TraktRules.SyncAllowed(gate))
+                var (conn, export) = Standing(tx, e.UserId);
+                if (conn == null || !export || !TraktRules.SyncAllowed(gate))
                 {
-                    return;
+                    return; // observe only: a play is never journaled while unlinked or reporting is off
                 }
                 var owner = Plays.OwnerOf(tx, e.UserId, e.PlaySessionId);
                 if (owner != null && owner != conn.Account)
@@ -159,7 +177,7 @@ namespace MovieParadise.Sync.Engine
             var gate = _host.TraktState(e.UserId);
             using (var tx = _db.Begin())
             {
-                var conn = SqlConnectionStore.Load(tx, e.UserId);
+                var (conn, export) = Standing(tx, e.UserId);
                 var scope = conn == null ? null : (Scope?)new Scope(e.UserId, conn.Account);
                 if (scope != null)
                 {
@@ -169,7 +187,8 @@ namespace MovieParadise.Sync.Engine
                 {
                     ServerItems.Put(tx, Record(e.Item), e.At);
                 }
-                var blocked = !TraktRules.SyncAllowed(gate);
+                // Observe only while reporting is off (J1a #1): changes are recorded as changes, never as work.
+                var blocked = !TraktRules.SyncAllowed(gate) || !export;
                 var d = e.Data;
                 Field(tx, scope, e, "played", Flag(d.Played), blocked, (prev, now) =>
                 {
@@ -202,19 +221,13 @@ namespace MovieParadise.Sync.Engine
 
         /// <summary>
         /// One field of a save: compared with its last observed value, consumed by our own pending application, else
-        /// turned into an action when <paramref name="eligible"/> says its reason may export it.
+        /// turned into an action when <paramref name="eligible"/> says its reason may export it. A field never observed is
+        /// initialized as it is, never inferred to have changed (J1a #4), except the played field of a TogglePlayed save.
         /// </summary>
         private static void Field(ISqlTransaction tx, Scope? scope, UserDataSaved e, string field, string? value, bool blocked,
             Func<string?, string?, (string Kind, Dictionary<string, object?> Extra)?> eligible, bool reobserve = false)
         {
             var (seen, previous, _) = ObservedFields.Get(tx, e.UserId, e.ItemId, field);
-            var stored = seen;
-            if (!seen && BaselineState.Done(tx, e.UserId))
-            {
-                // An item the link-time pass did not see (added to the server since): its fields started at the defaults.
-                seen = true;
-                previous = field == "played" || field == "favorite" ? "0" : null;
-            }
             // Our own save, by operation (the host flags events raised by its ApplyUserDataAsync), never by value: the pending
             // applications THAT save carried are acknowledged (finalized by the applier), even when the value did not change;
             // another field's outstanding application is not (r49).
@@ -228,15 +241,28 @@ namespace MovieParadise.Sync.Engine
                 // Played again by the user, by any path (a playback save included): a waiting unwatch is obsolete (r38).
                 Actions.Supersede(tx, scope.Value, ActionKinds.Unplayed, e.ItemId, e.At);
             }
-            if (seen && string.Equals(previous, value, StringComparison.Ordinal))
+            if (!seen)
             {
-                if (!stored)
+                if (!own && field == "played" && e.Reason == SaveReason.TogglePlayed)
                 {
-                    // The first real observation of an item the link pass did not see, equal to the assumed default: recorded,
-                    // so an older snapshot (the daily discovery's) can never stand in for it (r50). Not a change: never exported.
-                    ObservedFields.Put(tx, e.UserId, e.ItemId, field, value, PlayedProvenance.NonExportable, e.At);
+                    // An explicit toggle is the person's action now: a toggle always flips (J1a #4).
+                    previous = value == "1" ? "0" : "1";
+                    seen = true;
+                }
+                else
+                {
+                    // A field the engine never observed (the baseline missed the item, or a new field): recorded as it is, no
+                    // change inferred from a default (J1a #4, r53 #3); a played item first seen this way is Baseline (P-3).
+                    ObservedFields.Put(tx, e.UserId, e.ItemId, field, value, own ? PlayedProvenance.NonExportable : PlayedProvenance.Baseline, e.At);
+                    if (!own && field == "played" && value == "1")
+                    {
+                        ItemClassification.RecordIfAbsent(tx, e.UserId, e.ItemId, PlayedProvenance.Baseline, e.At);
+                    }
                     return;
                 }
+            }
+            else if (string.Equals(previous, value, StringComparison.Ordinal))
+            {
                 if (reobserve)
                 {
                     // The same value, but another operation stored it: a new observation identity, never exported.
@@ -245,8 +271,10 @@ namespace MovieParadise.Sync.Engine
                 return;
             }
             var provenance = ProvenanceRules.Classify(atLink: false, e.Reason, own, blocked);
-            var action = !seen || own || scope == null || !ProvenanceRules.Exportable(provenance) ? null : eligible(previous, value);
-            var obsTick = ObservedFields.Put(tx, e.UserId, e.ItemId, field, value, action == null ? PlayedProvenance.NonExportable : provenance, e.At);
+            var action = own || scope == null || !ProvenanceRules.Exportable(provenance) ? null : eligible(previous, value);
+            // A save that was not ours replaced a different value: a CHANGE, exportable or not (J1a #3 weighs it).
+            var obsTick = ObservedFields.Put(tx, e.UserId, e.ItemId, field, value, action == null ? PlayedProvenance.NonExportable : provenance, e.At,
+                change: !own);
             if (action == null)
             {
                 return; // a first sighting is not a change; ours, ineligible and non-exportable changes are only observed
@@ -274,6 +302,29 @@ namespace MovieParadise.Sync.Engine
                 payload[kv.Key] = kv.Value;
             }
             Actions.Record(tx, s, kind, e.ItemId, e.At, Json(payload), provenance, e.At, watch: kind == ActionKinds.Played, obsTick: obsTick);
+        }
+
+        /// <summary>
+        /// A new item on the server (J2: the host's ItemAdded, per linked user, with that user's data): recorded, its fields
+        /// observed as they are (J1a #4: a later first edit then has a real previous value; a played one is Baseline), and the
+        /// titles it names woken for the server application.
+        /// </summary>
+        public void OnItemAdded(string userId, ServerItemView item, DateTimeOffset at)
+        {
+            using (var tx = _db.Begin())
+            {
+                var (conn, _) = Standing(tx, userId);
+                if (conn != null)
+                {
+                    Discovered(tx, new Scope(userId, conn.Account), item, at);
+                }
+                else
+                {
+                    ServerItems.Put(tx, Record(item), at);
+                }
+                BaselinePass.Observe(tx, userId, item, at);
+                tx.Commit();
+            }
         }
 
         /// <summary>

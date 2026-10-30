@@ -63,10 +63,12 @@ public class BaselineAndLoopTests : IDisposable
         var intake = new Intake(_db, _host, _ => false);
         // A change after the link is a change: the first edit of a baseline-observed field exports.
         intake.OnUserData(new UserDataSaved { UserId = "u1", ItemId = "m1", Reason = SaveReason.UpdateUserData, Data = new ServerUserData { Played = true, IsFavorite = true, Rating = 9 }, At = T0, Item = Movie("m1", 1, null) });
-        // An item added to the server after the link starts at the defaults: its first favorite exports too.
+        // An item the engine never observed (J1a #4): its fields are initialized as they are, never inferred to have changed
+        // (the hosts observe new items as they arrive, so this happens only for one nothing reported).
         intake.OnUserData(new UserDataSaved { UserId = "u1", ItemId = "m4", Reason = SaveReason.UpdateUserRating, Data = new ServerUserData { IsFavorite = true }, At = T0, Item = Movie("m4", 4, null) });
         var open = In(tx => Actions.Open(tx, A, 10));
-        Assert.Equal(new[] { (ActionKinds.Rating, "m1"), (ActionKinds.Favorite, "m4") }, open.Select(a => (a.Kind, a.ItemId)));
+        Assert.Equal(new[] { (ActionKinds.Rating, "m1") }, open.Select(a => (a.Kind, a.ItemId)));
+        Assert.Equal("1", In(tx => ObservedFields.Get(tx, "u1", "m4", "favorite")).Value);
         Assert.Equal("8", JsonDocument.Parse(open[0].Payload).RootElement.GetProperty("previous").GetString());
 
         // Bring my earlier watches: one play per baseline item, dated its last played date (undated when none).

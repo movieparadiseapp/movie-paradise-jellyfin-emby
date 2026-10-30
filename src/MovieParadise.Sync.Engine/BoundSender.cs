@@ -1,3 +1,4 @@
+using System;
 using System.Net.Http;
 using System.Threading;
 using System.Threading.Tasks;
@@ -13,6 +14,11 @@ namespace MovieParadise.Sync.Engine
     /// A 401 gets one forced, bound refresh and then the identical request (a 401 is refused before execution, so
     /// the first send applied nothing); if that refresh fails, nothing more is sent.
     /// </summary>
+    /// <remarks>
+    /// <c>stillWanted</c> (J1a, r57 #2) is asked after the token is in hand and right before EACH transport send, the retry
+    /// after a 401 included: a token refresh can wait on the network while intake journals something that makes the request
+    /// obsolete. False sends nothing and throws <see cref="SendWithheldException"/>.
+    /// </remarks>
     public sealed class BoundSender
     {
         private readonly string _serverUser;
@@ -27,10 +33,14 @@ namespace MovieParadise.Sync.Engine
         }
 
         public async Task<ApiAnswer> SendAsync(GateHold hold, LinkBinding link, HttpMethod method, string pathAndQuery, byte[]? body,
-            string? idempotencyKey, CancellationToken ct)
+            string? idempotencyKey, CancellationToken ct, Func<bool>? stillWanted = null)
         {
             hold.Require(_serverUser);
             var token = await _tokens.AccessTokenAsync(link, false, ct).ConfigureAwait(false);
+            if (stillWanted != null && !stillWanted())
+            {
+                throw new SendWithheldException();
+            }
             var answer = await _transport.SendAsync(method, pathAndQuery, token, body, idempotencyKey, ct).ConfigureAwait(false);
             if (answer.Kind != AnswerKind.Unauthorized)
             {
@@ -38,7 +48,17 @@ namespace MovieParadise.Sync.Engine
             }
             hold.Require(_serverUser);
             token = await _tokens.AccessTokenAsync(link, true, ct).ConfigureAwait(false);
+            if (stillWanted != null && !stillWanted())
+            {
+                throw new SendWithheldException(); // the 401 ran nothing: nothing has run
+            }
             return await _transport.SendAsync(method, pathAndQuery, token, body, idempotencyKey, ct).ConfigureAwait(false);
         }
+    }
+
+    /// <summary>The request was not sent: right before the send, the caller found it no longer wanted (nothing ran).</summary>
+    public sealed class SendWithheldException : Exception
+    {
+        public SendWithheldException() : base("the request is no longer wanted: nothing was sent") { }
     }
 }

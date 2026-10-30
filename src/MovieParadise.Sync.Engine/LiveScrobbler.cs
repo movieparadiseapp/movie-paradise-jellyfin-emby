@@ -60,6 +60,17 @@ namespace MovieParadise.Sync.Engine
         }
 
         /// <summary>Sends the queued events under the user's link gate; returns how many were sent.</summary>
+        /// <summary>Drops the queued live events (J1a #1: reporting is off; nothing of it is ever sent later). Returns how many.</summary>
+        public int Discard()
+        {
+            var n = 0;
+            while (_queue.TryDequeue(out _))
+            {
+                n++;
+            }
+            return n;
+        }
+
         public async Task<int> DrainAsync(GateHold hold, CancellationToken ct)
         {
             hold.Require(_scope.ServerUser);

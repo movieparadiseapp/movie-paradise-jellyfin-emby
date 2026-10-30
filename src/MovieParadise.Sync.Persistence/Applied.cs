@@ -87,6 +87,20 @@ namespace MovieParadise.Sync.Persistence
         }
     }
 
+    /// <summary>A server user's settings as stored (JSON; the engine reads them through its host profile, J1a #1).</summary>
+    public static class UserSettingsRows
+    {
+        public static string? Get(ISqlTransaction tx, string serverUser)
+        {
+            var rows = tx.Query("SELECT json FROM user_settings WHERE server_user = $1", serverUser);
+            return rows.Count == 0 ? null : rows[0].Text(0);
+        }
+
+        public static void Put(ISqlTransaction tx, string serverUser, string json, DateTimeOffset now) =>
+            tx.Execute(@"INSERT INTO user_settings (server_user, json, updated_at) VALUES ($1, $2, $3)
+                ON CONFLICT (server_user) DO UPDATE SET json = excluded.json, updated_at = excluded.updated_at", serverUser, json, Time.ToMs(now));
+    }
+
     /// <summary>The daily sweep of the server application (r48): every replica title marked dirty once a day.</summary>
     public static class ApplySweep
     {

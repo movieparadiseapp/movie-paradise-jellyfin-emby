@@ -18,8 +18,15 @@ internal sealed class GateHost : IMediaServerHost
 
     public TraktGate TraktState(string userId) => Gate;
 
+    /// <summary>Runs before each page is read (a library changing during an enumeration).</summary>
+    public Action<string?>? OnPage;
+
+    public int Pages;
+
     public Task<ServerItemPage> ItemsAsync(string userId, IReadOnlyCollection<ServerItemKind> kinds, string? pageToken, CancellationToken ct)
     {
+        Pages++;
+        OnPage?.Invoke(pageToken);
         var start = pageToken == null ? 0 : int.Parse(pageToken);
         var page = Library.Where(i => kinds.Contains(i.Kind)).Skip(start).Take(PageSize).ToList();
         var next = start + PageSize < Library.Count ? (start + PageSize).ToString() : null;
@@ -34,7 +41,7 @@ internal sealed class GateHost : IMediaServerHost
     public Task<IReadOnlyList<string>> SharedGroupAsync(string itemId, CancellationToken ct) =>
         Task.FromResult<IReadOnlyList<string>>(Groups.TryGetValue(itemId, out var g) ? g : new[] { itemId });
     public bool IsPlaybackActive(string userId, IReadOnlyCollection<string> itemIds) => false;
-    public Task ApplyUserDataAsync(string userId, string itemId, UserDataChange change, CancellationToken ct) => throw new NotSupportedException();
+    public Task<bool> ApplyUserDataAsync(string userId, string itemId, UserDataChange change, CancellationToken ct) => throw new NotSupportedException();
     public Task<IReadOnlyList<string>?> PlaylistItemsAsync(string userId, string playlistId, CancellationToken ct) => throw new NotSupportedException();
     public Task<string> CreatePlaylistAsync(string userId, string name, string ownerToken, IReadOnlyList<string> itemIds, CancellationToken ct) => throw new NotSupportedException();
     public Task<string?> FindPlaylistByTokenAsync(string userId, string ownerToken, CancellationToken ct) => throw new NotSupportedException();

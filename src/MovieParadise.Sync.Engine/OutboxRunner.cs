@@ -41,11 +41,16 @@ namespace MovieParadise.Sync.Engine
         private readonly Pacer _pacer;
         private readonly IMediaServerHost _host;
         private readonly Func<DateTimeOffset> _now;
+        private readonly IdentityResolver? _resolver;
+        private readonly Func<SyncSwitches> _switches;
 
         /// <summary>While P-6 blocks the user, frozen requests wait this long before the next look.</summary>
         public static readonly TimeSpan BlockedWait = TimeSpan.FromMinutes(5);
 
-        public OutboxRunner(ISqlDatabase db, Scope scope, BoundSender sender, Pacer pacer, IMediaServerHost host, Func<DateTimeOffset>? now = null)
+        /// <param name="resolver">Builds a show's index when a held episode removal needs it (r57 #4).</param>
+        /// <param name="switches">The user's current switches: a removal goes only while the unwatch opt-in is on (r57 #1).</param>
+        public OutboxRunner(ISqlDatabase db, Scope scope, BoundSender sender, Pacer pacer, IMediaServerHost host, Func<DateTimeOffset>? now = null,
+            IdentityResolver? resolver = null, Func<SyncSwitches>? switches = null)
         {
             _db = db;
             _scope = scope;
@@ -53,12 +58,16 @@ namespace MovieParadise.Sync.Engine
             _pacer = pacer;
             _host = host;
             _now = now ?? (() => DateTimeOffset.UtcNow);
+            _resolver = resolver;
+            _switches = switches ?? (() => new SyncSwitches { UnwatchToMp = true });
         }
 
         /// <summary>Sends what is due; returns when it should run again (null: nothing pending).</summary>
         public async Task<DateTimeOffset?> RunAsync(GateHold hold, LinkBinding link, CancellationToken ct)
         {
             hold.Require(_scope.ServerUser);
+            // A send that never recorded its answer (the process stopped mid-send) may have run (J1a #3).
+            In(tx => Outbox.ResolveInterruptedDispatches(tx, _scope));
             In(tx => RetireOtherGenerations(tx, link.Generation));
             In(ReconcilePlays);
             // The first requests that may actually go now, past any the pacing holds back (r39: a backlog of big writes
@@ -75,24 +84,55 @@ namespace MovieParadise.Sync.Engine
                 {
                     continue; // an earlier send in this run used the balance it needed
                 }
+                if (!await RevalidateAsync(hold, link, entry, ct).ConfigureAwait(false))
+                {
+                    continue; // an obsolete, withdrawn or unresolved removal: retired, held, or to review (J1a #3)
+                }
+                if (!TraktRules.SyncAllowed(_host.TraktState(_scope.ServerUser)))
+                {
+                    return _now() + BlockedWait; // P-6 again after the revalidation's own network step (r58 #2)
+                }
                 var cls = entry.Kind == "scrobble" ? RequestClass.Scrobble : RequestClass.Write;
-                var answer = await _sender.SendAsync(hold, link, HttpMethod.Post, entry.Request.Path, entry.Request.Body, entry.Request.IdempotencyKey, ct)
-                    .ConfigureAwait(false);
+                In(tx => Outbox.BeginDispatch(tx, entry.Request.Id)); // committed before the request leaves (r54 #2)
+                ApiAnswer answer;
+                var blocked = false;
+                try
+                {
+                    // Asked again right before each transport send, after the token is in hand (r57 #2): intake journals
+                    // independently of the gate, so a watch can land while a refresh waits on the network.
+                    // P-6 is part of it (r58 #2): a Trakt connection appearing meanwhile keeps the request pending, unchanged.
+                    answer = await _sender.SendAsync(hold, link, HttpMethod.Post, entry.Request.Path, entry.Request.Body, entry.Request.IdempotencyKey, ct,
+                        () =>
+                        {
+                            blocked = !TraktRules.SyncAllowed(_host.TraktState(_scope.ServerUser));
+                            return !blocked && In(tx => Revalidated(tx, entry, null)) == Verdict.Ready;
+                        }).ConfigureAwait(false);
+                }
+                catch (SendWithheldException)
+                {
+                    In(tx => Outbox.EndDispatch(tx, entry.Request.Id, settled: false, mayHaveRun: false));
+                    if (blocked)
+                    {
+                        return _now() + BlockedWait;
+                    }
+                    continue;
+                }
+                catch (Exception e) when (e is LinkChangedException || e is NeedsRelinkException || e is TemporarilyUnavailableException)
+                {
+                    // Refused before the request was sent (the link or its token): nothing ran.
+                    In(tx => Outbox.EndDispatch(tx, entry.Request.Id, settled: false, mayHaveRun: false));
+                    throw;
+                }
                 _pacer.Observe(cls, answer);
                 if (answer.Status == 403 && answer.ErrorCode == "integration_released")
                 {
+                    In(tx => Outbox.EndDispatch(tx, entry.Request.Id, settled: false, mayHaveRun: false));
                     throw new IntegrationReleasedException(); // refused by the claim fence before anything ran
                 }
                 In(tx =>
                 {
-                    if (cls == RequestClass.Scrobble)
-                    {
-                        RecordScrobble(tx, entry, answer);
-                    }
-                    else
-                    {
-                        RecordWrite(tx, entry, answer);
-                    }
+                    var settled = cls == RequestClass.Scrobble ? RecordScrobble(tx, entry, answer) : RecordWrite(tx, entry, answer);
+                    Outbox.EndDispatch(tx, entry.Request.Id, settled, MayHaveRun(answer, settled));
                 });
             }
             // The earliest EFFECTIVE time (r38): each pending request's own retry time or its pacing deadline, whichever is later.
@@ -102,6 +142,154 @@ namespace MovieParadise.Sync.Engine
                 next = Min(next, Eligible(entry));
             }
             return next;
+        }
+
+        /// <summary>
+        /// Whether a send's answer leaves its outcome unknown: a lost answer, a 5xx, a request still in progress, or a 2xx that
+        /// does not answer this exact request. A 429 or a refusal before admission ran nothing.
+        /// </summary>
+        private static bool MayHaveRun(ApiAnswer answer, bool settled)
+        {
+            switch (answer.Kind)
+            {
+                case AnswerKind.Ok:
+                    return !settled;
+                case AnswerKind.LostAnswer:
+                    return true;
+                case AnswerKind.Retryable:
+                    return answer.Status >= 500 || answer.ErrorCode == "in_progress";
+                default:
+                    return false;
+            }
+        }
+
+        /// <summary>Where a request stands before a send (r58 #1: a terminal decision ends every path to the send).</summary>
+        private enum Verdict
+        {
+            /// <summary>It may be sent now.</summary>
+            Ready,
+            /// <summary>An unresolved episode removal needs its show's index built first.</summary>
+            NeedsIndex,
+            /// <summary>Held back (deferred): looked at again later.</summary>
+            Held,
+            /// <summary>Retired or sent to review, or no longer pending: never sent.</summary>
+            Terminal,
+        }
+
+        /// <summary>
+        /// Revalidation before the send marker (J1a #3), with the one step it may need from the network: a held episode
+        /// removal whose evidence is unresolved for want of the show's index gets the index built (paced, resumable: r57 #4)
+        /// and is classified again. Returns whether the request may be sent now.
+        /// </summary>
+        private async Task<bool> RevalidateAsync(GateHold hold, LinkBinding link, OutboxEntry entry, CancellationToken ct)
+        {
+            var shows = new List<long>();
+            var verdict = In(tx => Revalidated(tx, entry, _resolver == null ? null : shows));
+            if (verdict != Verdict.NeedsIndex)
+            {
+                return verdict == Verdict.Ready;
+            }
+            DateTimeOffset? wait = null;
+            foreach (var show in shows)
+            {
+                var index = await _resolver!.IndexForAsync(hold, link, show, ct).ConfigureAwait(false);
+                if (index.Episodes == null)
+                {
+                    wait = index.Wait?.NotBefore ?? _now() + OutboundPlanner.UnresolvedWait;
+                }
+            }
+            if (wait != null)
+            {
+                In(tx => Outbox.Defer(tx, entry.Request.Id, wait.Value));
+                return false;
+            }
+            return In(tx => Revalidated(tx, entry, null)) == Verdict.Ready;
+        }
+
+        /// <summary>
+        /// Before a request is sent (J1a #3, on every pass, and again right before each transport send): it must still be
+        /// pending (r58 #1); then, for a request holding unwatch items, the user's current unwatch opt-in (r57 #1: off withdraws
+        /// every removal) and the classification of each open unwatch item. A withdrawn or obsolete removal retires the request
+        /// when none of its open items can have run (the others are moved to a new request), else the request goes to review
+        /// and is never replayed; an unresolved one past WaitLimit goes to review; otherwise an unresolved episode whose show
+        /// has no usable stored index is reported in <paramref name="needIndex"/> (when given) for the caller to build, and
+        /// anything else unresolved is held.
+        /// </summary>
+        private Verdict Revalidated(ISqlTransaction tx, OutboxEntry entry, List<long>? needIndex)
+        {
+            var id = entry.Request.Id;
+            if (!Outbox.IsPending(tx, id))
+            {
+                return Verdict.Terminal;
+            }
+            var open = Actions.ItemsOf(tx, id).Where(i => !i.Final)
+                .Select(i => (i.Index, Action: Actions.Get(tx, _scope, i.ActionId)))
+                .Where(x => x.Action != null && x.Action.Kind == ActionKinds.Unplayed).ToList();
+            if (open.Count == 0)
+            {
+                return Verdict.Ready;
+            }
+            // Read this pass, after interrupted sends were resolved: an earlier send of THIS request may have run.
+            var mayHaveRun = entry.Unknown || entry.Dispatching;
+            var withdrawn = !_switches().UnwatchToMp;
+            var obsolete = new HashSet<string>(StringComparer.Ordinal);
+            var unresolved = false;
+            var shows = new List<long>();
+            foreach (var (_, a) in open)
+            {
+                var standing = withdrawn ? UnwatchStanding.Obsolete : UnwatchClassifier.Classify(tx, _scope, a!, a!.TargetKey ?? "", _now());
+                if (standing == UnwatchStanding.Obsolete)
+                {
+                    obsolete.Add(a!.Id);
+                }
+                else if (standing == UnwatchStanding.Unresolved)
+                {
+                    unresolved = true;
+                    if (a!.TargetKey != null && TryParseKey(a.TargetKey, out var show, out var episode) && episode != null
+                        && Identity.Index(tx, show, _now(), null, Identity.IndexFor) == null && !shows.Contains(show))
+                    {
+                        shows.Add(show);
+                    }
+                }
+            }
+            if (obsolete.Count > 0)
+            {
+                if (!mayHaveRun)
+                {
+                    Outbox.RetireSuperseded(tx, _scope, id, obsolete, _now());
+                }
+                else
+                {
+                    ToReviewUnknown(tx, id, withdrawn ? "unwatch_off" : "superseded_unknown");
+                }
+                return Verdict.Terminal;
+            }
+            if (!unresolved)
+            {
+                return Verdict.Ready;
+            }
+            if (open.Any(x => _now() - x.Action!.ObservedAt >= OutboundPlanner.WaitLimit))
+            {
+                ToReviewUnknown(tx, id, "unwatch_unresolved"); // never discarded on doubt: the person decides
+                return Verdict.Terminal;
+            }
+            if (needIndex != null && shows.Count > 0)
+            {
+                needIndex.AddRange(shows);
+                return Verdict.NeedsIndex;
+            }
+            Outbox.Defer(tx, id, _now() + OutboundPlanner.UnresolvedWait);
+            return Verdict.Held;
+        }
+
+        /// <summary>A request whose open items may have run, and which must not go again: every open item to review.</summary>
+        private void ToReviewUnknown(ISqlTransaction tx, Guid id, string reason)
+        {
+            foreach (var (index, _, _) in Actions.ItemsOf(tx, id).Where(i => !i.Final))
+            {
+                Actions.RecordItemOutcome(tx, id, index, "superseded", reason, true, true, _now());
+            }
+            Outbox.Finish(tx, id, Outbox.Review, reason, null);
         }
 
         /// <summary>When a pending request may actually go: its retry time, and its class's pacing (writes by their open cost).</summary>
@@ -115,7 +303,7 @@ namespace MovieParadise.Sync.Engine
 
         // ---- scrobble stops ------------------------------------------------------------------------------------
 
-        private void RecordScrobble(ISqlTransaction tx, OutboxEntry entry, ApiAnswer answer)
+        private bool RecordScrobble(ISqlTransaction tx, OutboxEntry entry, ApiAnswer answer)
         {
             var id = entry.Request.Id;
             var play = Plays.ByRequest(tx, _scope, id);
@@ -134,13 +322,13 @@ namespace MovieParadise.Sync.Engine
                         }
                     }
                     Outbox.Finish(tx, id, Outbox.Done, "processed", null);
-                    return;
+                    return true;
                 case CompletionOutcome.ReplayExpired:
                 case CompletionOutcome.PremiumRequired:
                     // Its outcome is unknown: only the replica can tell (never the history route).
                     ToReconcile(tx, play);
                     Outbox.Finish(tx, id, Outbox.Review, outcome == CompletionOutcome.ReplayExpired ? "replay_expired" : "premium_required", answer.ErrorCode);
-                    return;
+                    return false;
                 case CompletionOutcome.Refused:
                     Actions.RecordItemOutcome(tx, id, 0, "refused", answer.ErrorCode, true, true, _now());
                     if (play != null)
@@ -148,17 +336,17 @@ namespace MovieParadise.Sync.Engine
                         Plays.Transition(tx, _scope, play.Id, CompletionState.Attempted, CompletionState.Review, _now());
                     }
                     Outbox.Finish(tx, id, Outbox.Review, "refused", answer.ErrorCode);
-                    return;
+                    return true;
                 default:
                     // Admitted but not processed, retryable, or lost: the identical request again.
                     Outbox.RecordAttempt(tx, id, outcome.ToString(), answer.ErrorCode, _now() + Backoff(entry, answer));
-                    return;
+                    return false;
             }
         }
 
         // ---- writes --------------------------------------------------------------------------------------------
 
-        private void RecordWrite(ISqlTransaction tx, OutboxEntry entry, ApiAnswer answer)
+        private bool RecordWrite(ISqlTransaction tx, OutboxEntry entry, ApiAnswer answer)
         {
             var id = entry.Request.Id;
             var items = Actions.ItemsOf(tx, id);
@@ -170,7 +358,7 @@ namespace MovieParadise.Sync.Engine
                     {
                         // Not a well-formed answer to this exact request: it may have run, so it is a lost answer.
                         Outbox.RecordAttempt(tx, id, "malformed", null, _now() + Backoff(entry, answer));
-                        return;
+                        return false;
                     }
                     foreach (var (index, actionId, _) in items)
                     {
@@ -185,7 +373,7 @@ namespace MovieParadise.Sync.Engine
                     {
                         Outbox.RecordAttempt(tx, id, "incomplete", null, _now() + (answer.Headers.RetryAfter ?? DefaultWait));
                     }
-                    return;
+                    return true;
                 case AnswerKind.ReplayExpired:
                 case AnswerKind.IdempotencyMismatch:
                 case AnswerKind.Refused:
@@ -210,11 +398,11 @@ namespace MovieParadise.Sync.Engine
                         }
                     }
                     Outbox.Finish(tx, id, Outbox.Review, answer.Kind.ToString(), answer.ErrorCode);
-                    return;
+                    return false;
                 }
                 default:
                     Outbox.RecordAttempt(tx, id, answer.Kind.ToString(), answer.ErrorCode, _now() + Backoff(entry, answer));
-                    return;
+                    return false;
             }
         }
 
@@ -272,14 +460,14 @@ namespace MovieParadise.Sync.Engine
                 }
                 if (action.Kind == ActionKinds.Unplayed)
                 {
-                    // Any watch of this item or of the same canonical target (another copy), by observation order (r39).
-                    stale = stale || ObservedFields.Get(tx, _scope.ServerUser, action.ItemId, "played").Value != "0"
-                        || Actions.NewerWatch(tx, _scope, action.ItemId, key, action.ObservedAt, action.Id);
+                    // A newer watch of its exact target (J1a #3); unresolved evidence requeues it, and the planner waits on it.
+                    stale = stale || UnwatchClassifier.Classify(tx, _scope, action, key, _now()) == UnwatchStanding.Obsolete;
                 }
                 if (!stale)
                 {
+                    // Requeued in its ORIGINAL place in the journal's order, so what came after it still weighs against it.
                     Actions.Record(tx, _scope, action.Kind, action.ItemId, action.ObservedAt, action.Payload, action.Provenance, _now(),
-                        watch: action.Watch, obsTick: action.ObsTick);
+                        watch: action.Watch, obsTick: action.ObsTick, seq: action.Seq);
                     FieldAcks.Record(tx, _scope, key, OutboundPlanner.HoldField(action.Kind), null);
                 }
                 return;

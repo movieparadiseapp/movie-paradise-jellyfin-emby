@@ -275,32 +275,14 @@ namespace MovieParadise.Sync.Engine
         private bool NamesAnotherTitle(ISqlTransaction tx, ServerItemRecord item, long title)
         {
             var type = item.Kind == "movie" ? "movie" : "show";
-            return Pairs(item.Kind == "episode" ? item.SeriesIds : item.Ids).Any(p => Replica.TitlesBy(tx, _scope, p.Provider, p.Value, type).Any(t => t != title));
+            return TargetIdentity.Pairs(item.Kind == "episode" ? item.SeriesIds : item.Ids).Any(p => Replica.TitlesBy(tx, _scope, p.Provider, p.Value, type).Any(t => t != title));
         }
 
         private static (bool, int, DateTimeOffset?) Summary((bool Watched, int Plays, bool Claimed, DateTimeOffset? Last) w) =>
             (w.Watched, w.Plays, w.Claimed && w.Plays == 0 ? null : w.Last);
 
         /// <summary>The server items of a kind whose provider ids name this title and only this title (every id agrees).</summary>
-        private List<ServerItemRecord> Mapped(long media, string kind) => In(tx => Mapped(tx, media, kind));
-
-        private List<ServerItemRecord> Mapped(ISqlTransaction tx, long media, string kind)
-        {
-            var found = new Dictionary<string, ServerItemRecord>(StringComparer.Ordinal);
-            var type = kind == "movie" ? "movie" : "show";
-            foreach (var (provider, value) in Replica.IdsOf(tx, _scope, media))
-            {
-                foreach (var item in ServerItems.By(tx, kind, provider, value))
-                {
-                    found[item.ItemId] = item;
-                }
-            }
-            return found.Values.Where(item => Pairs(item.Ids).All(p =>
-            {
-                var titles = Replica.TitlesBy(tx, _scope, p.Provider, p.Value, type);
-                return titles.Count == 0 || (titles.Count == 1 && titles[0] == media);
-            })).OrderBy(i => i.ItemId, StringComparer.Ordinal).ToList();
-        }
+        private List<ServerItemRecord> Mapped(long media, string kind) => In(tx => TargetIdentity.Mapped(tx, _scope, media, kind));
 
         // ---- per item ------------------------------------------------------------------------------------------
 
@@ -488,46 +470,9 @@ namespace MovieParadise.Sync.Engine
             {
                 return false;
             }
-            var copies = Copies(tx, want);
+            var copies = TargetIdentity.Copies(tx, _scope, want.Title, want.Episode, want.TargetKey);
             return unmapped.Any(copies.Contains);
         });
-
-        /// <summary>
-        /// The server items that may be the same target: a movie's mapped copies; for an episode, every episode item of the
-        /// show's mapped series (conservative: any of them may match it); and every recorded member of a pair of the target.
-        /// </summary>
-        private HashSet<string> Copies(ISqlTransaction tx, Desired want)
-        {
-            var set = new HashSet<string>(StringComparer.Ordinal);
-            if (want.Episode == null)
-            {
-                foreach (var item in Mapped(tx, want.Title, "movie"))
-                {
-                    set.Add(item.ItemId);
-                }
-            }
-            else
-            {
-                foreach (var series in Mapped(tx, want.Title, "series"))
-                {
-                    foreach (var ep in ServerItems.EpisodesOf(tx, series.ItemId))
-                    {
-                        set.Add(ep.ItemId);
-                    }
-                }
-            }
-            foreach (var (key, target, _, _) in Baselines.OfTitle(tx, _scope, want.Title, "watched"))
-            {
-                if (target == want.TargetKey)
-                {
-                    foreach (var member in ItemKeys.Members(tx, _scope, key))
-                    {
-                        set.Add(member);
-                    }
-                }
-            }
-            return set;
-        }
 
         /// <summary>The count/date projection, or a verified clear; returns a retry time when verification is unavailable.</summary>
         private async Task<DateTimeOffset?> WatchedAsync(GateHold hold, LinkBinding link, string itemId, ProviderIds current, string itemKey, IReadOnlyCollection<string> group,
@@ -718,7 +663,19 @@ namespace MovieParadise.Sync.Engine
             }
             var ids = In(tx => pending.Select(p => PendingApplications.Add(tx, _scope, itemId, p.Field, p.Preimage, p.Expected, _now(), itemKey, p.Mp, want.TargetKey)).ToList());
             change.Applications = ids; // only this save's callbacks acknowledge them (r49)
-            await _host.ApplyUserDataAsync(User, itemId, change, ct).ConfigureAwait(false);
+            if (!await _host.ApplyUserDataAsync(User, itemId, change, ct).ConfigureAwait(false))
+            {
+                // Nothing was saved (gone, or no longer the user's to see, J1a #6): the applications never happened; the pairs
+                // stay, and the target is decided again later.
+                In(tx =>
+                {
+                    foreach (var id in ids)
+                    {
+                        PendingApplications.Remove(tx, id);
+                    }
+                });
+                return _now() + Retry;
+            }
             In(tx =>
             {
                 foreach (var id in ids)
@@ -838,7 +795,7 @@ namespace MovieParadise.Sync.Engine
                 {
                     if (ReplicaView.Of(Replica.Title(tx, _scope, media)).OnWatchlist && (type == "movie" || type == "show"))
                     {
-                        list.AddRange(Mapped(tx, media, type == "movie" ? "movie" : "series").Select(i => i.ItemId));
+                        list.AddRange(TargetIdentity.Mapped(tx, _scope, media, type == "movie" ? "movie" : "series").Select(i => i.ItemId));
                     }
                 }
                 return list.Distinct(StringComparer.Ordinal).OrderBy(x => x, StringComparer.Ordinal).ToList();
@@ -885,22 +842,6 @@ namespace MovieParadise.Sync.Engine
         }
 
         // ---- helpers -------------------------------------------------------------------------------------------
-
-        private static IEnumerable<(string Provider, string Value)> Pairs(ProviderIds ids)
-        {
-            if (ids.Tmdb != null)
-            {
-                yield return ("tmdb", ids.Tmdb.Value.ToString(CultureInfo.InvariantCulture));
-            }
-            if (ids.Imdb != null)
-            {
-                yield return ("imdb", ids.Imdb);
-            }
-            if (ids.Tvdb != null)
-            {
-                yield return ("tvdb", ids.Tvdb.Value.ToString(CultureInfo.InvariantCulture));
-            }
-        }
 
         private static string Flag(bool v) => v ? "1" : "0";
 

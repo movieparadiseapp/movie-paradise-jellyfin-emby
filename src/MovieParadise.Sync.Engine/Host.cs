@@ -182,8 +182,12 @@ namespace MovieParadise.Sync.Engine
         /// <summary>P-6: whether the user has a native Trakt connection on this server (an unreadable or unknown shape is Unknown).</summary>
         TraktGate TraktState(string userId);
 
-        /// <summary>Applies a change to the user's data on the item (C4b; the engine records its pending application first).</summary>
-        Task ApplyUserDataAsync(string userId, string itemId, UserDataChange change, CancellationToken ct);
+        /// <summary>
+        /// Applies a change to the user's data on the item (C4b; the engine records its pending application first). False when
+        /// nothing was saved (J1a #6: the item is gone, or no longer accessible to the user): the engine then never treats the
+        /// change as applied.
+        /// </summary>
+        Task<bool> ApplyUserDataAsync(string userId, string itemId, UserDataChange change, CancellationToken ct);
 
         /// <summary>
         /// The plugin's own To Watch playlist of the user, found by the playlist id it was created with (never by name: a

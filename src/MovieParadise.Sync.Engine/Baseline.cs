@@ -19,52 +19,73 @@ namespace MovieParadise.Sync.Engine
     {
         internal static readonly IReadOnlyCollection<ServerItemKind> Kinds = new[] { ServerItemKind.Movie, ServerItemKind.Episode, ServerItemKind.Series };
 
+        /// <summary>Full enumerations at most (J1a #5): a pass that finds nothing unseen ends it.</summary>
+        public const int MaxPasses = 3;
+
+        /// <summary>
+        /// Enumerates the user's items until a whole pass finds no item it had not seen (a library change during an offset
+        /// enumeration can skip one: the next pass catches it), at most <see cref="MaxPasses"/>, then marks the baseline done.
+        /// Resumable by repetition: observations already made win.
+        /// </summary>
         public static async Task RunAsync(IMediaServerHost host, ISqlDatabase db, string serverUser, Func<DateTimeOffset> now, CancellationToken ct)
         {
-            string? token = null;
-            do
+            for (var pass = 1; pass <= MaxPasses; pass++)
             {
-                var page = await host.ItemsAsync(serverUser, Kinds, token, ct).ConfigureAwait(false);
-                using (var tx = db.Begin())
+                var unseen = 0;
+                string? token = null;
+                do
                 {
-                    foreach (var item in page.Items)
+                    var page = await host.ItemsAsync(serverUser, Kinds, token, ct).ConfigureAwait(false);
+                    using (var tx = db.Begin())
                     {
-                        var at = now();
-                        ServerItems.Put(tx, Intake.Record(item), at);
-                        Observe(tx, serverUser, item, at);
+                        foreach (var item in page.Items)
+                        {
+                            var at = now();
+                            ServerItems.Put(tx, Intake.Record(item), at);
+                            if (Observe(tx, serverUser, item, at))
+                            {
+                                unseen++;
+                            }
+                        }
+                        tx.Commit();
                     }
-                    if (page.Next == null)
-                    {
-                        BaselineState.MarkDone(tx, serverUser, now());
-                    }
-                    tx.Commit();
+                    token = page.Next;
                 }
-                token = page.Next;
+                while (token != null);
+                if (unseen == 0 || pass == MaxPasses)
+                {
+                    break;
+                }
             }
-            while (token != null);
+            using (var tx = db.Begin())
+            {
+                BaselineState.MarkDone(tx, serverUser, now());
+                tx.Commit();
+            }
         }
 
         /// <summary>
         /// Observes an item's fields as they are, classified Baseline (never sent automatically): at the link, and for an item
         /// the daily discovery finds that no event reported (r49). Observations already made win.
         /// </summary>
-        internal static void Observe(ISqlTransaction tx, string serverUser, ServerItemView item, DateTimeOffset at)
+        internal static bool Observe(ISqlTransaction tx, string serverUser, ServerItemView item, DateTimeOffset at)
         {
             var d = item.UserData;
             if (d == null)
             {
-                return;
+                return false;
             }
-            if (d.Played)
+            if (d.Played && !ObservedFields.Get(tx, serverUser, item.ItemId, "played").Seen)
             {
                 ItemClassification.RecordIfAbsent(tx, serverUser, item.ItemId, PlayedProvenance.Baseline, at);
             }
-            ObservedFields.PutIfAbsent(tx, serverUser, item.ItemId, "played", d.Played ? "1" : "0", PlayedProvenance.Baseline, at);
-            ObservedFields.PutIfAbsent(tx, serverUser, item.ItemId, "favorite", d.IsFavorite ? "1" : "0", PlayedProvenance.Baseline, at);
-            ObservedFields.PutIfAbsent(tx, serverUser, item.ItemId, "rating", d.Rating?.ToString("R", CultureInfo.InvariantCulture), PlayedProvenance.Baseline, at);
-            ObservedFields.PutIfAbsent(tx, serverUser, item.ItemId, "likes", d.Likes == null ? null : d.Likes.Value ? "1" : "0", PlayedProvenance.Baseline, at);
+            var unseen = ObservedFields.PutIfAbsent(tx, serverUser, item.ItemId, "played", d.Played ? "1" : "0", PlayedProvenance.Baseline, at);
+            unseen |= ObservedFields.PutIfAbsent(tx, serverUser, item.ItemId, "favorite", d.IsFavorite ? "1" : "0", PlayedProvenance.Baseline, at);
+            unseen |= ObservedFields.PutIfAbsent(tx, serverUser, item.ItemId, "rating", d.Rating?.ToString("R", CultureInfo.InvariantCulture), PlayedProvenance.Baseline, at);
+            unseen |= ObservedFields.PutIfAbsent(tx, serverUser, item.ItemId, "likes", d.Likes == null ? null : d.Likes.Value ? "1" : "0", PlayedProvenance.Baseline, at);
             ObservedFields.PutIfAbsent(tx, serverUser, item.ItemId, "last_played",
                 d.LastPlayedDate?.ToUniversalTime().ToString("o", CultureInfo.InvariantCulture), PlayedProvenance.Baseline, at);
+            return unseen;
         }
 
         /// <summary>
