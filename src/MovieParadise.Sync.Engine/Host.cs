@@ -149,6 +149,13 @@ namespace MovieParadise.Sync.Engine
         /// application is acknowledged only by the save that carried it, never by another save of the same item).
         /// </summary>
         public IReadOnlyList<Guid> Applications { get; set; } = Array.Empty<Guid>();
+
+        /// <summary>
+        /// Emby (Phase E design v11, E-e): a TogglePlayed save setting played whose item's alternate versions do not all carry
+        /// exactly the same strict ids. One click saves every version, so which one the person marked cannot be told: the
+        /// change is observed, never exported, and is no watch evidence.
+        /// </summary>
+        public bool VersionsDisagree { get; set; }
     }
 
     /// <summary>

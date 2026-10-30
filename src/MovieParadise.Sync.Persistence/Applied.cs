@@ -10,21 +10,48 @@ namespace MovieParadise.Sync.Persistence
     /// </summary>
     public static class ApplyDirty
     {
+        /// <summary>Marks a title dirty and due now (an MP change or a server event wakes a waiting title early).</summary>
         public static void Mark(ISqlTransaction tx, Scope s, long mediaId, DateTimeOffset now) =>
-            tx.Execute(@"INSERT INTO apply_dirty (server_user, account, media_id, marked_at) VALUES ($1, $2, $3, $4)
-                ON CONFLICT (server_user, account, media_id) DO UPDATE SET marked_at = excluded.marked_at",
+            tx.Execute(@"INSERT INTO apply_dirty (server_user, account, media_id, marked_at, due_at) VALUES ($1, $2, $3, $4, 0)
+                ON CONFLICT (server_user, account, media_id) DO UPDATE SET marked_at = excluded.marked_at, due_at = 0",
                 s.ServerUser, s.Account, mediaId, Time.ToMs(now));
 
-        /// <summary>The oldest dirty titles, with when each was marked (a later mark means the title changed again).</summary>
-        public static IReadOnlyList<(long MediaId, DateTimeOffset MarkedAt)> Next(ISqlTransaction tx, Scope s, int limit)
+        /// <summary>
+        /// The oldest dirty titles that are due, with when each was marked (a later mark means the title changed again): a
+        /// title waiting for its retry time is skipped, so titles that keep waiting never starve one behind them (r72).
+        /// </summary>
+        public static IReadOnlyList<(long MediaId, DateTimeOffset MarkedAt)> Next(ISqlTransaction tx, Scope s, DateTimeOffset now, int limit)
         {
             var list = new List<(long, DateTimeOffset)>();
-            foreach (var r in tx.Query(@"SELECT media_id, marked_at FROM apply_dirty WHERE server_user = $1 AND account = $2
-                ORDER BY marked_at, media_id LIMIT $3", s.ServerUser, s.Account, (long)limit))
+            foreach (var r in tx.Query(@"SELECT media_id, marked_at FROM apply_dirty WHERE server_user = $1 AND account = $2 AND due_at <= $3
+                ORDER BY marked_at, media_id LIMIT $4", s.ServerUser, s.Account, Time.ToMs(now), (long)limit))
             {
                 list.Add((r.Long(0)!.Value, Time.FromMs(r.Long(1)!.Value)));
             }
             return list;
+        }
+
+        /// <summary>
+        /// Keeps a title applied as of <paramref name="markedAt"/> waiting until <paramref name="due"/> (durable, across
+        /// restarts); a mark made since keeps it due now.
+        /// </summary>
+        public static void Defer(ISqlTransaction tx, Scope s, long mediaId, DateTimeOffset markedAt, DateTimeOffset due) =>
+            tx.Execute("UPDATE apply_dirty SET due_at = $5 WHERE server_user = $1 AND account = $2 AND media_id = $3 AND marked_at <= $4",
+                s.ServerUser, s.Account, mediaId, Time.ToMs(markedAt), Time.ToMs(due));
+
+        /// <summary>
+        /// When the applier should run again: now when a title is already due (one a batch did not reach, or one marked during
+        /// the pass), else the earliest retry time of a waiting title; null when nothing is dirty (r79).
+        /// </summary>
+        public static DateTimeOffset? EarliestDue(ISqlTransaction tx, Scope s, DateTimeOffset now)
+        {
+            var rows = tx.Query("SELECT MIN(due_at) FROM apply_dirty WHERE server_user = $1 AND account = $2", s.ServerUser, s.Account);
+            if (rows.Count == 0 || rows[0].IsNull(0))
+            {
+                return null;
+            }
+            var due = Time.FromMs(rows[0].Long(0)!.Value);
+            return due < now ? now : due;
         }
 
         /// <summary>Clears a title applied as of <paramref name="markedAt"/>: a mark made since keeps it dirty.</summary>

@@ -18,7 +18,8 @@ namespace MovieParadise.Sync.Engine
 
     /// <summary>
     /// Classifies an unplayed intent (J1a #3, r55, r56) by what was journaled after it, in the journal's one tick order:
-    /// its own item watched again (a watch action, or a played CHANGE to "1") -> Obsolete; another item's watch action mapped
+    /// its own item watched again (a watch action, a played CHANGE to "1" from a played operation, or the stop evidence of a
+    /// play this account owns: Phase E design v11) -> Obsolete; another item's watch action mapped
     /// to the same canonical target -> Obsolete, mapped elsewhere -> ignored, unmapped on a possible copy -> Unresolved;
     /// another item's played change to "1" -> its exact identity decides (strict movie ids, the episode matcher on the stored
     /// index): the same target -> Obsolete, another -> ignored, unknown -> Unresolved. First sightings, baselines and our own
@@ -26,7 +27,7 @@ namespace MovieParadise.Sync.Engine
     /// </summary>
     internal static class UnwatchClassifier
     {
-        /// <summary>Its own item watched again after it (a watch action, or a played change to "1"): obsolete before any target is known.</summary>
+        /// <summary>Its own item watched again after it (a watch action, or watch evidence): obsolete before any target is known.</summary>
         internal static bool OwnItemWatchedAgain(ISqlTransaction tx, Scope scope, ActionRecord unplayed)
         {
             foreach (var (itemId, _) in Actions.WatchesAfter(tx, scope, unplayed.Seq, unplayed.Id))
@@ -36,8 +37,16 @@ namespace MovieParadise.Sync.Engine
                     return true;
                 }
             }
-            return ObservedFields.ChangedAfter(tx, scope.ServerUser, "played", "1", unplayed.Seq).Contains(unplayed.ItemId);
+            return WatchEvidenceAfter(tx, scope, unplayed.Seq).Contains(unplayed.ItemId);
         }
+
+        /// <summary>
+        /// The items with watch evidence after the tick (Phase E design v11, E-a): a played change from an explicit played
+        /// operation, or the first delivery of a completed stop of a play this scope's account owns.
+        /// </summary>
+        private static IReadOnlyList<string> WatchEvidenceAfter(ISqlTransaction tx, Scope scope, long afterTick) =>
+            ObservedFields.ChangedAfter(tx, scope.ServerUser, "played", "1", afterTick)
+                .Concat(PlayEvidence.After(tx, scope, afterTick)).Distinct(StringComparer.Ordinal).ToList();
 
         internal static UnwatchStanding Classify(ISqlTransaction tx, Scope scope, ActionRecord unplayed, string targetKey, DateTimeOffset now)
         {
@@ -59,7 +68,7 @@ namespace MovieParadise.Sync.Engine
                     unresolved = true;
                 }
             }
-            foreach (var itemId in ObservedFields.ChangedAfter(tx, scope.ServerUser, "played", "1", unplayed.Seq))
+            foreach (var itemId in WatchEvidenceAfter(tx, scope, unplayed.Seq))
             {
                 if (itemId == unplayed.ItemId)
                 {

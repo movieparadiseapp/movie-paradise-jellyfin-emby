@@ -13,8 +13,11 @@ namespace MovieParadise.Sync.Engine
     /// </summary>
     public sealed class HostProfile
     {
-        /// <summary>Resume points to the server (P-4: Emby only).</summary>
+        /// <summary>Resume points to the server (P-4, revised by Phase E v6: off on both servers in 7.0.0).</summary>
         public bool AllowResumeToServer { get; set; }
+
+        /// <summary>Ratings to the server at all (Emby: off until the owner decides P-12, whatever is stored).</summary>
+        public bool AllowRatingsToServer { get; set; } = true;
 
         /// <summary>The plugin-owned To Watch playlist (Emby only).</summary>
         public bool AllowToWatch { get; set; }
@@ -24,7 +27,11 @@ namespace MovieParadise.Sync.Engine
 
         public static HostProfile Jellyfin => new HostProfile { RatingsToServerDefault = true };
 
-        public static HostProfile Emby => new HostProfile { AllowResumeToServer = true, AllowToWatch = true };
+        /// <summary>
+        /// Emby (Phase E design v11): resume out off, because a position written to one item lands on every item Emby keeps on
+        /// the same user-data record (P-4 revised); ratings out off until P-12.
+        /// </summary>
+        public static HostProfile Emby => new HostProfile { AllowToWatch = true, AllowRatingsToServer = false };
     }
 
     /// <summary>A server user's switches (J1a #1), stored in the journal as JSON.</summary>
@@ -51,7 +58,7 @@ namespace MovieParadise.Sync.Engine
         public UserSettings Clamp(HostProfile profile) => new UserSettings
         {
             SyncEnabled = SyncEnabled, ServerToMp = ServerToMp, MpToServer = MpToServer,
-            RatingsToServer = RatingsToServer ?? profile.RatingsToServerDefault, UnwatchToMp = UnwatchToMp,
+            RatingsToServer = (RatingsToServer ?? profile.RatingsToServerDefault) && profile.AllowRatingsToServer, UnwatchToMp = UnwatchToMp,
             ResumeToServer = ResumeToServer && profile.AllowResumeToServer, ToWatch = ToWatch && profile.AllowToWatch,
         };
 

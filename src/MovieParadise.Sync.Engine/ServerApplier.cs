@@ -91,7 +91,7 @@ namespace MovieParadise.Sync.Engine
                 await SweepAsync(ct).ConfigureAwait(false);
             }
             DateTimeOffset? next = null;
-            foreach (var (media, markedAt) in In(tx => ApplyDirty.Next(tx, _scope, TitlesPerRun)))
+            foreach (var (media, markedAt) in In(tx => ApplyDirty.Next(tx, _scope, _now(), TitlesPerRun)))
             {
                 var retry = await ApplyTitleAsync(hold, link, media, switches, ct).ConfigureAwait(false);
                 if (retry == null)
@@ -100,8 +100,15 @@ namespace MovieParadise.Sync.Engine
                 }
                 else
                 {
+                    // Waits durably until its retry time (r72): skipped until then, so it never starves the titles behind it.
+                    In(tx => ApplyDirty.Defer(tx, _scope, media, markedAt, retry.Value));
                     next = next == null || retry < next ? retry : next;
                 }
+            }
+            var due = In(tx => ApplyDirty.EarliestDue(tx, _scope, _now()));
+            if (due != null && (next == null || due < next))
+            {
+                next = due; // a title deferred by an earlier pass or before a restart
             }
             if (switches.ToWatch)
             {
@@ -307,7 +314,7 @@ namespace MovieParadise.Sync.Engine
                 return null; // one application per user-data group
             }
             var change = new UserDataChange();
-            var pending = new List<(string Field, string? Preimage, string? Expected, string? Mp)>();
+            var pending = new List<(string Field, string? Preimage, string? Expected, string? Mp, string? Summary)>();
             var lost = new List<string>();
             DateTimeOffset? retry = null;
             // A field with an application still outstanding is not decided until it is finalized or recovered (r48), and keeps
@@ -328,7 +335,7 @@ namespace MovieParadise.Sync.Engine
                     var mp = ack.Uncovered ? ack.Value == "1" : want.Favorite.Value;
                     var d = FieldReconciler.Decide(Baselines.Get<bool>(tx, _scope, itemKey, ActionKinds.Favorite, want.TargetKey), mp, data.IsFavorite, true, true);
                     Act(tx, d, itemKey, want.TargetKey, ActionKinds.Favorite, item.ItemId, mp ? "1" : "0", Flag(data.IsFavorite), lost,
-                        v => { change.IsFavorite = v; pending.Add((ActionKinds.Favorite, Flag(data.IsFavorite), Flag(v), Flag(v))); });
+                        v => { change.IsFavorite = v; pending.Add((ActionKinds.Favorite, Flag(data.IsFavorite), Flag(v), Flag(v), null)); });
                 }
                 // Rating (Jellyfin numeric; Emby behind P-12).
                 if (want.RatingApplies && switches.RatingsToServer && want.InLibrary && !Fenced(tx, ActionKinds.Rating))
@@ -346,7 +353,7 @@ namespace MovieParadise.Sync.Engine
                         {
                             change.Rating = v;
                         }
-                        pending.Add((ActionKinds.Rating, R(data.Rating), R(v), R(v)));
+                        pending.Add((ActionKinds.Rating, R(data.Rating), R(v), R(v), null));
                     });
                 }
             });
@@ -376,13 +383,13 @@ namespace MovieParadise.Sync.Engine
                     if (fresh && point.PositionMs * 10000 != data.PlaybackPositionTicks)
                     {
                         change.PlaybackPositionTicks = point.PositionMs * 10000;
-                        pending.Add(("position", T(data.PlaybackPositionTicks), T(change.PlaybackPositionTicks.Value), point.EventAt.ToUnixTimeMilliseconds().ToString(CultureInfo.InvariantCulture)));
+                        pending.Add(("position", T(data.PlaybackPositionTicks), T(change.PlaybackPositionTicks.Value), point.EventAt.ToUnixTimeMilliseconds().ToString(CultureInfo.InvariantCulture), null));
                     }
                 }
                 else if (applied.Known && applied.Server != 0 && applied.Server == data.PlaybackPositionTicks && Completed(want, applied.Mp))
                 {
                     change.PlaybackPositionTicks = 0;
-                    pending.Add(("position", T(data.PlaybackPositionTicks), "0", applied.Mp.ToString(CultureInfo.InvariantCulture)));
+                    pending.Add(("position", T(data.PlaybackPositionTicks), "0", applied.Mp.ToString(CultureInfo.InvariantCulture), null));
                 }
             }
             if (fenced)
@@ -476,12 +483,13 @@ namespace MovieParadise.Sync.Engine
 
         /// <summary>The count/date projection, or a verified clear; returns a retry time when verification is unavailable.</summary>
         private async Task<DateTimeOffset?> WatchedAsync(GateHold hold, LinkBinding link, string itemId, ProviderIds current, string itemKey, IReadOnlyCollection<string> group,
-            Desired want, ServerUserData data, UserDataChange change, List<(string Field, string? Preimage, string? Expected, string? Mp)> pending, CancellationToken ct)
+            Desired want, ServerUserData data, UserDataChange change, List<(string Field, string? Preimage, string? Expected, string? Mp, string? Summary)> pending, CancellationToken ct)
         {
             var (watched, plays, last) = want.Watched;
             var pair = In(tx => Baselines.Get<bool>(tx, _scope, itemKey, "watched", want.TargetKey));
             var d = FieldReconciler.Decide(pair, watched, data.Played, true, true);
             var count = Math.Max(1, plays);
+            var summary = SummaryOf(count, last);
             var candidate = itemKey + "|" + want.TargetKey;
             if (!(d.Action == FieldAction.WriteToServer && !d.Value))
             {
@@ -490,7 +498,7 @@ namespace MovieParadise.Sync.Engine
             if (d.Action == FieldAction.WriteToServer && d.Value)
             {
                 Project(change, count, last);
-                pending.Add(("played", Flag(data.Played), "1", "1"));
+                pending.Add(("played", Flag(data.Played), "1", "1", summary));
                 return null;
             }
             if (d.Action == FieldAction.WriteToServer && !d.Value)
@@ -513,7 +521,7 @@ namespace MovieParadise.Sync.Engine
                 {
                     case UnwatchDecision.ApplyOnServer:
                         change.Played = false;
-                        pending.Add(("played", Flag(data.Played), "0", "0"));
+                        pending.Add(("played", Flag(data.Played), "0", "0", null));
                         return null;
                     case UnwatchDecision.PreserveAndRemap:
                         In(tx => Conflicts.Add(tx, _scope, itemId, "unwatch_mapping_invalid",
@@ -526,13 +534,27 @@ namespace MovieParadise.Sync.Engine
                         return null;
                 }
             }
-            if (watched && data.Played && pair.Known && pair.Server
-                && (data.PlayCount != count || !SameDay(data.LastPlayedDate, last)))
+            if (watched && data.Played && pair.Known && pair.Server)
             {
-                // Watched on both sides as reconciled: the summary follows MP's, decreases and earlier/undated dates too.
-                Project(change, count, last);
-                pending.Add(("played", "1", "1", "1"));
-                return null;
+                // Watched on both sides as reconciled: the summary follows MP's CHANGES (Phase E design v11, E-b), decreases
+                // and earlier/undated dates too. A summary already applied is never written again for a server-only change
+                // (another item on a shared Emby record, or a local edit), so two titles on one record cannot rewrite it on
+                // every pass.
+                var stored = In(tx => Baselines.Get<string>(tx, _scope, itemKey, "watched_summary", want.TargetKey));
+                var applied = stored.Known && stored.Mp == summary;
+                if (data.PlayCount != count || !SameDay(data.LastPlayedDate, last))
+                {
+                    if (!applied)
+                    {
+                        Project(change, count, last);
+                        pending.Add(("played", "1", "1", "1", summary));
+                        return null;
+                    }
+                }
+                else if (!applied)
+                {
+                    In(tx => Baselines.Put(tx, _scope, itemKey, "watched_summary", new FieldBaseline<string>(summary, summary), want.TargetKey));
+                }
             }
             if (d.Action == FieldAction.None)
             {
@@ -553,6 +575,18 @@ namespace MovieParadise.Sync.Engine
             {
                 change.ClearLastPlayedDate = true;
             }
+        }
+
+        /// <summary>The watched summary as the pair stores it: the play count and the last played time (milliseconds, or empty).</summary>
+        private static string SummaryOf(int count, DateTimeOffset? last) =>
+            count.ToString(CultureInfo.InvariantCulture) + "|" + (last == null ? "" : last.Value.ToUnixTimeMilliseconds().ToString(CultureInfo.InvariantCulture));
+
+        /// <summary>Whether the server shows this summary (the projection's own comparison).</summary>
+        private static bool SummaryShown(string summary, ServerUserData d)
+        {
+            var parts = summary.Split('|');
+            var last = parts[1].Length == 0 ? (DateTimeOffset?)null : DateTimeOffset.FromUnixTimeMilliseconds(long.Parse(parts[1], CultureInfo.InvariantCulture));
+            return d.PlayCount == int.Parse(parts[0], CultureInfo.InvariantCulture) && SameDay(d.LastPlayedDate, last);
         }
 
         private static bool SameDay(DateTimeOffset? a, DateTimeOffset? b) => a == null ? b == null : b != null && (a.Value - b.Value).Duration() < TimeSpan.FromSeconds(1);
@@ -647,7 +681,7 @@ namespace MovieParadise.Sync.Engine
         // ---- the save lifecycle --------------------------------------------------------------------------------
 
         private async Task<DateTimeOffset?> SaveAsync(string itemId, IReadOnlyList<string> group, string itemKey, Desired want, UserDataChange change,
-            List<(string Field, string? Preimage, string? Expected, string? Mp)> pending, CancellationToken ct)
+            List<(string Field, string? Preimage, string? Expected, string? Mp, string? Summary)> pending, CancellationToken ct)
         {
             if (!TraktRules.SyncAllowed(_host.TraktState(User)))
             {
@@ -661,7 +695,8 @@ namespace MovieParadise.Sync.Engine
             {
                 return _now() + Retry; // a local watch appeared since the decision: it wins, decided again later (r48)
             }
-            var ids = In(tx => pending.Select(p => PendingApplications.Add(tx, _scope, itemId, p.Field, p.Preimage, p.Expected, _now(), itemKey, p.Mp, want.TargetKey)).ToList());
+            var ids = In(tx => pending.Select(p => PendingApplications.Add(tx, _scope, itemId, p.Field, p.Preimage, p.Expected, _now(), itemKey, p.Mp, want.TargetKey,
+                p.Summary, p.Summary)).ToList());
             change.Applications = ids; // only this save's callbacks acknowledge them (r49)
             if (!await _host.ApplyUserDataAsync(User, itemId, change, ct).ConfigureAwait(false))
             {
@@ -688,11 +723,13 @@ namespace MovieParadise.Sync.Engine
 
         /// <summary>
         /// Ends a pending application whose save happened: deleted, and the pair moved to (MP, expected) unless a newer pair
-        /// was written since the application began. observed_fields is never rewritten here (the callback recorded it).
+        /// was written since the application began; a played application's watched summary moves with the watched pair, in
+        /// the same transaction (E-b). observed_fields is never rewritten here (the callback recorded it).
         /// </summary>
         private void Finalize(ISqlTransaction tx, Guid id)
         {
-            var p = tx.Query("SELECT field, item_key, mp_value, expected, created_tick, target_key FROM pending_applications WHERE id = $1", id.ToString("N"));
+            var p = tx.Query("SELECT field, item_key, mp_value, expected, created_tick, target_key, summary_mp, summary_expected FROM pending_applications WHERE id = $1",
+                id.ToString("N"));
             if (p.Count == 0)
             {
                 return;
@@ -713,6 +750,10 @@ namespace MovieParadise.Sync.Engine
                     break;
                 case "played":
                     Baselines.PutIfNotNewer(tx, _scope, itemKey, "watched", new FieldBaseline<bool>(mp == "1", expected == "1"), tick, target);
+                    if (!p[0].IsNull(6))
+                    {
+                        Baselines.PutIfNotNewer(tx, _scope, itemKey, "watched_summary", new FieldBaseline<string>(p[0].Text(6)!, p[0].Text(7)!), tick, target);
+                    }
                     break;
                 case "position":
                     // The resume point we own on the item: the MP point's event time and the position we wrote.
@@ -724,8 +765,9 @@ namespace MovieParadise.Sync.Engine
 
         /// <summary>
         /// Pending applications older than <see cref="RecoverAfter"/> (a crash around a save): an acknowledged one is
-        /// finalized; an unacknowledged one is read back: the expected value present and nothing observed since -> the
-        /// observation (NonExportable) and finalized; else deleted. Either way its title is woken, so the field the
+        /// finalized (with its watched summary, never read back: a later shared-record change must not erase proof of a
+        /// delivered summary, r75); an unacknowledged one is read back: the expected value (and summary) present and nothing
+        /// observed since -> the observation (NonExportable) and finalized; else deleted. Either way its title is woken, so the field the
         /// application fenced is decided again (r49).
         /// </summary>
         public async Task RecoverAsync(GateHold hold, CancellationToken ct)
@@ -746,7 +788,8 @@ namespace MovieParadise.Sync.Engine
                 var current = view?.UserData == null ? null : Encode(view.UserData, p.Field);
                 In(tx =>
                 {
-                    if (current != null && current == p.Expected && (p.Field == "position" || ObservedFields.TickOf(tx, User, p.ItemId, p.Field) <= p.CreatedTick))
+                    if (current != null && current == p.Expected && (p.Field == "position" || ObservedFields.TickOf(tx, User, p.ItemId, p.Field) <= p.CreatedTick)
+                        && (p.SummaryExpected == null || SummaryShown(p.SummaryExpected, view!.UserData!)))
                     {
                         if (p.Field != "position")
                         {

@@ -248,10 +248,13 @@ public class IntakeTests : IDisposable
         Assert.Equal(121361, P(played).GetProperty("series").GetProperty("tvdb").GetInt64());
         Save(SaveReason.TogglePlayed, new ServerUserData { Played = false }, ep);
         Assert.Equal(ActionKinds.Unplayed, Assert.Single(Open()).Kind);
-        // A playback save is evidence only (no played action), but played again it makes the waiting unwatch
-        // obsolete (r38: a stale unwatch must never remove the newer watch).
+        // A playback save alone is no watch evidence (Phase E design v11, E-a: Emby keeps an existing played bit on an
+        // incomplete stop); a completed playback is, and makes the waiting unwatch obsolete (r38).
         Save(SaveReason.PlaybackFinished, new ServerUserData { Played = true, PlayCount = 2 }, ep);
-        Assert.Empty(Open());
+        Assert.Equal(ActionKinds.Unplayed, Assert.Single(Open()).Kind);
+        Play(PlaybackEventKind.Started, ep, "p1");
+        Play(PlaybackEventKind.Stopped, ep, "p1", complete: true);
+        Assert.DoesNotContain(Open(), a => a.Kind == ActionKinds.Unplayed);
     }
 
     [Fact]
@@ -283,5 +286,31 @@ public class IntakeTests : IDisposable
         Assert.Equal((true, "8"), In(tx => ObservedFields.Get(tx, "u1", "m1", "rating")) is var o ? (o.Seen, o.Value) : default);
         Assert.Equal(0L, In(tx => tx.Query("SELECT COUNT(*) FROM actions")[0].Long(0)));
         Assert.Equal(0L, In(tx => tx.Query("SELECT COUNT(*) FROM plays")[0].Long(0)));
+    }
+
+    // ---- Phase E design v11, E-c: a multi-episode file never exports, by any path --------------------------------------
+
+    [Fact]
+    public void AMultiEpisodeFilesPlayedEditsAreObservedReportedOnceAndNeverExported()
+    {
+        Setup();
+        var file = Episode("e23", end: 3);
+        Save(SaveReason.Other, new ServerUserData(), file);
+        Save(SaveReason.TogglePlayed, new ServerUserData { Played = true, PlayCount = 1 }, file);
+        Assert.Empty(Open());
+        Save(SaveReason.TogglePlayed, new ServerUserData { Played = false }, file);
+        Assert.Empty(Open());
+        Assert.Equal("unsupported_multi_episode", Assert.Single(In(tx => Conflicts.Open(tx, A, 10))).Kind);
+        Assert.Equal("0", In(tx => ObservedFields.Get(tx, "u1", "e23", "played")).Value);
+    }
+
+    [Fact]
+    public void BringingEarlierWatchesSkipsAMultiEpisodeFile()
+    {
+        Setup();
+        Save(SaveReason.Other, new ServerUserData { Played = true }, Movie());
+        Save(SaveReason.Other, new ServerUserData { Played = true }, Episode("e23", end: 3));
+        Assert.Equal(1, BaselinePass.BringEarlierWatches(_db, A, T0));
+        Assert.Equal("m1", Assert.Single(Open()).ItemId);
     }
 }

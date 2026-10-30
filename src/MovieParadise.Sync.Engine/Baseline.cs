@@ -112,6 +112,10 @@ namespace MovieParadise.Sync.Engine
                     {
                         continue; // a show's watches come per episode
                     }
+                    if (item.Kind == "episode" && item.Number != null && item.NumberEnd != null && item.NumberEnd > item.Number)
+                    {
+                        continue; // a multi-episode file never sends anything (E-c): one item cannot say which episodes were seen
+                    }
                     var last = ObservedFields.Get(tx, scope.ServerUser, itemId, "last_played").Value;
                     var payload = new Dictionary<string, object?>
                     {

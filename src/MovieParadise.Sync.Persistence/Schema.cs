@@ -396,6 +396,28 @@ CREATE TABLE release_obligations (
 );
 CREATE INDEX release_obligations_by_user ON release_obligations (server_user, next_at);
 ",
+            // 6: Phase E (design v11): a durable due time for the dirty-title queue (r72), the watched summary a played
+            // application carries (E-b), and once-per-stop playback evidence with its owner account (E-a, r75-r78), seeded
+            // from the plays this journal already has (a play whose stop was recorded is consumed).
+            @"
+ALTER TABLE apply_dirty ADD COLUMN due_at INTEGER NOT NULL DEFAULT 0;
+CREATE INDEX apply_dirty_due ON apply_dirty (server_user, account, due_at, marked_at);
+ALTER TABLE pending_applications ADD COLUMN summary_mp TEXT;
+ALTER TABLE pending_applications ADD COLUMN summary_expected TEXT;
+CREATE TABLE play_evidence (
+    server_user     TEXT NOT NULL,
+    session_id      TEXT NOT NULL,
+    account         INTEGER NOT NULL,
+    item_id         TEXT NOT NULL,
+    started_at      INTEGER NOT NULL,
+    evidence_tick   INTEGER,
+    PRIMARY KEY (server_user, session_id)
+);
+CREATE INDEX play_evidence_ticks ON play_evidence (server_user, account, evidence_tick);
+INSERT OR IGNORE INTO play_evidence (server_user, session_id, account, item_id, started_at, evidence_tick)
+    SELECT server_user, session_id, account, item_id, created_at, CASE WHEN action_id IS NULL THEN NULL ELSE 0 END
+    FROM plays ORDER BY created_at, rowid
+",
         };
 
         public static int LatestVersion => Migrations.Length;

@@ -15,6 +15,12 @@ internal sealed class FakeServer : IMediaServerHost
 {
     public readonly Dictionary<string, ServerItemView> Items = new();
     public readonly Dictionary<string, string[]> Groups = new();
+
+    /// <summary>
+    /// Emby's shared records as the plugin does NOT see them (Phase E design v11): a save lands on every item of the record,
+    /// SharedGroupAsync still answers the item alone, and the callback is raised for the saved item only.
+    /// </summary>
+    public readonly Dictionary<string, string[]> Records = new();
     public readonly HashSet<string> Playing = new();
     public readonly Dictionary<string, (string Name, string? Token, List<string> Items)> Lists = new();
     public readonly List<(string Item, UserDataChange Change)> Saves = new();
@@ -73,7 +79,8 @@ internal sealed class FakeServer : IMediaServerHost
             return Task.FromResult(false);
         }
         Saves.Add((itemId, change));
-        foreach (var member in Groups.TryGetValue(itemId, out var g) ? g : new[] { itemId })
+        var record = Records.TryGetValue(itemId, out var r) ? r : null;
+        foreach (var member in record ?? (Groups.TryGetValue(itemId, out var g) ? g : new[] { itemId }))
         {
             var d = Items[member].UserData!;
             if (change.Played != null) d.Played = change.Played.Value;
@@ -84,6 +91,10 @@ internal sealed class FakeServer : IMediaServerHost
             if (change.Rating != null) d.Rating = change.Rating;
             if (change.ClearRating) d.Rating = null;
             if (change.PlaybackPositionTicks != null) d.PlaybackPositionTicks = change.PlaybackPositionTicks.Value;
+            if (record != null && member != itemId)
+            {
+                continue; // Emby raises the save's callback for the saved item only
+            }
             // The host raises the save's callback synchronously, flagged as the plugin's own.
             Intake?.OnUserData(new UserDataSaved
             {
@@ -412,6 +423,9 @@ public class ServerApplierTests : IDisposable
         Assert.NotNull(retry);
         _server.Playing.Clear();
         await Apply();
+        Assert.Empty(_server.Saves); // the held title waits durably for its retry time (r72), even when woken earlier
+        _now = retry!.Value;
+        await Apply();
         Assert.Single(_server.Saves);
     }
 
@@ -650,7 +664,7 @@ public class ServerApplierTests : IDisposable
         In(tx => FieldAcks.Record(tx, A, "mp:5", "watched", null));
         await Apply();
         Assert.False(_server.Items["m1"].UserData!.Played);
-        Assert.Contains(In(tx => ApplyDirty.Next(tx, A, 10)), d => d.MediaId == 5); // still owed
+        Assert.Contains(In(tx => ApplyDirty.Next(tx, A, DateTimeOffset.MaxValue, 10)), d => d.MediaId == 5); // still owed
         // A covering traversal clears the hold and wakes the title.
         using (var tx = _db.Begin())
         {
@@ -660,7 +674,7 @@ public class ServerApplierTests : IDisposable
             tx.Commit();
         }
         _feed.FoldStored();
-        Assert.Contains(In(tx => ApplyDirty.Next(tx, A, 10)), d => d.MediaId == 5);
+        Assert.Contains(In(tx => ApplyDirty.Next(tx, A, DateTimeOffset.MaxValue, 10)), d => d.MediaId == 5);
         await Apply();
         Assert.True(_server.Items["m1"].UserData!.Played);
         // A new copy appears: its title is applied again.
@@ -669,13 +683,13 @@ public class ServerApplierTests : IDisposable
         await Apply();
         Assert.True(_server.Items["m1b"].UserData!.Played);
         // And once a day, everything: the sweep marks every title again and applies it.
-        Assert.Empty(In(tx => ApplyDirty.Next(tx, A, 10)));
+        Assert.Empty(In(tx => ApplyDirty.Next(tx, A, DateTimeOffset.MaxValue, 10)));
         var firstSweep = In(tx => ApplySweep.Last(tx, A))!.Value;
         _now = T0.AddDays(1).AddMinutes(1);
         await Apply();
         Assert.Equal(_now, In(tx => ApplySweep.Last(tx, A))!.Value);
         Assert.True(firstSweep < _now);
-        Assert.Empty(In(tx => ApplyDirty.Next(tx, A, 10)));
+        Assert.Empty(In(tx => ApplyDirty.Next(tx, A, DateTimeOffset.MaxValue, 10)));
     }
 
     // #6: a deleted title's projections are verified and cleared (or preserved when a merge moved them).
@@ -860,7 +874,7 @@ public class ServerApplierTests : IDisposable
         _now = T0.AddMinutes(1);
         Assert.NotNull(await Apply()); // fenced: a retry, the title stays dirty
         Assert.Equal(8, _server.Items["m1"].UserData!.Rating);
-        Assert.Single(In(tx => ApplyDirty.Next(tx, A, 10)));
+        Assert.Single(In(tx => ApplyDirty.Next(tx, A, DateTimeOffset.MaxValue, 10)));
         _now = T0.AddMinutes(6);
         await Recover();
         await Apply();
@@ -1143,5 +1157,94 @@ public class ServerApplierTests : IDisposable
         _now = T0.AddMinutes(2);
         await Apply();
         Assert.True(_server.Items["m1"].UserData!.IsFavorite);
+    }
+
+    // ---- Phase E design v11 ------------------------------------------------------------------------------------------
+
+    private static string Watched(int plays, string last) => Lib(extra: $",\"watched\":{{\"plays\":{plays},\"last_watched_at\":\"{last}\"}}");
+
+    private void Sweep() => In(tx =>
+    {
+        ApplyDirty.Mark(tx, A, 5, _now);
+        ApplyDirty.Mark(tx, A, 6, _now);
+        return 0;
+    });
+
+    // E-b (r73 #2): two watched titles on one Emby record with different play counts and dates: each summary is written once,
+    // then nothing more over repeated sweeps and a restart (it follows MP changes only).
+    [Fact]
+    public async Task TwoTitlesOnOneRecordNeverRewriteEachOthersSummary()
+    {
+        _server.Items["m1"] = Movie("m1", 550, new ServerUserData());
+        _server.Items["m2"] = Movie("m2", 660, new ServerUserData());
+        _server.Records["m1"] = _server.Records["m2"] = new[] { "m1", "m2" };
+        await Setup(Title(5, 550, Watched(1, "2026-10-01T20:00:00Z")), Title(6, 660, Watched(2, "2026-10-05T20:00:00Z")));
+        for (var pass = 0; pass < 4; pass++)
+        {
+            await Apply();
+            _now = _now.AddMinutes(10);
+            Sweep();
+        }
+        Assert.Equal(new[] { "m1", "m2" }, _server.Saves.Select(x => x.Item));
+        Assert.Empty(In(tx => Actions.Open(tx, A, 10))); // the shared record's silent change is never exported
+        Build(); // a restart
+        for (var pass = 0; pass < 2; pass++)
+        {
+            Sweep();
+            await Apply();
+            _now = _now.AddMinutes(10);
+        }
+        Assert.Equal(2, _server.Saves.Count);
+    }
+
+    // E-b (r74): a crash after the save, before finalizing: recovery finalizes the summary with the pair, no second write.
+    [Fact]
+    public async Task ASummaryAcknowledgedBeforeACrashIsFinalizedByRecovery()
+    {
+        _server.Items["m1"] = Movie("m1", 550, new ServerUserData());
+        await Setup(Title(5, 550, Watched(2, "2026-10-05T20:00:00Z")));
+        _server.CrashAfterCallback = true;
+        await Assert.ThrowsAsync<IOException>(() => Apply());
+        _server.CrashAfterCallback = false;
+        Build(); // a restart
+        _now = _now + ServerApplier.RecoverAfter + TimeSpan.FromMinutes(1);
+        await Apply();
+        var summary = In(tx => Baselines.Get<string>(tx, A, "item:m1", "watched_summary", "mp:5"));
+        Assert.True(summary.Known);
+        Assert.Equal("2|" + DateTimeOffset.Parse("2026-10-05T20:00:00Z").ToUnixTimeMilliseconds(), summary.Mp);
+        Sweep();
+        await Apply();
+        Assert.Single(_server.Saves);
+    }
+
+    // r72 #5: titles that keep waiting never starve a healthy one behind them, across a restart and repeated wakes.
+    [Fact]
+    public async Task WaitingTitlesNeverStarveAHealthyOne()
+    {
+        var titles = new List<string>();
+        for (var i = 0; i < 50; i++)
+        {
+            _server.Items["w" + i] = Movie("w" + i, 1000 + i, new ServerUserData());
+            _server.Playing.Add("w" + i);
+            titles.Add(Title(100 + i, 1000 + i, Lib(favorite: true)));
+        }
+        _server.Items["h"] = Movie("h", 2000, new ServerUserData());
+        titles.Add(Title(200, 2000, Lib(favorite: true)));
+        await Setup(titles.ToArray());
+        // Only the returned deadlines drive the passes (r79): no early wakes.
+        var next = await Apply(); // the 50 oldest wait for playback; the healthy one is still due behind them
+        Assert.Empty(_server.Saves);
+        Assert.Equal(_now, next);
+        next = await Apply();
+        Assert.Equal(new[] { "h" }, _server.Saves.Select(x => x.Item));
+        Assert.True(next > _now); // only the waiting ones remain: their retry time
+        Build(); // a restart
+        _now = next!.Value;
+        next = await Apply(); // still playing: they wait again; nothing else is owed
+        Assert.Single(_server.Saves);
+        _server.Playing.Clear();
+        _now = next!.Value;
+        await Apply();
+        Assert.Equal(51, _server.Saves.Count);
     }
 }

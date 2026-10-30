@@ -422,8 +422,77 @@ public class JournalTests : IDisposable
             Assert.Equal((long)Schema.LatestVersion, tx.Query("SELECT version FROM schema_version")[0].Long(0));
             var a = Actions.Get(tx, A, "a1")!;
             Assert.Equal((0L, false, (string?)null), (a.ObsTick, a.Lost, a.BaselineKey));
-            Assert.Empty(ApplyDirty.Next(tx, A, 10));
+            Assert.Empty(ApplyDirty.Next(tx, A, DateTimeOffset.MaxValue, 10));
             tx.Commit();
         }
+    }
+
+    // ---- Phase E design v11 ------------------------------------------------------------------------------------------
+
+    // E-a (r75-r77): the first watch stop of a known play consumes its row once; only the owner, while linked, gets evidence.
+    [Fact]
+    public void AStopConsumesItsPlayOnceAndOnlyItsLinkedOwnerGetsEvidence()
+    {
+        var db = _f.Open();
+        using var tx = db.Begin();
+        PlayEvidence.Begin(tx, "user-1", "s1", 100, "m1", T0);
+        PlayEvidence.Begin(tx, "user-1", "s1", 200, "m1", T0); // a repeated start keeps the first owner
+        Assert.Equal(StopEvidence.NoStart, PlayEvidence.Consume(tx, "user-1", "never-started", 100));
+        Assert.Equal(StopEvidence.Ineligible, PlayEvidence.Consume(tx, "user-1", "s1", 200)); // another account's play
+        Assert.Equal(StopEvidence.AlreadyConsumed, PlayEvidence.Consume(tx, "user-1", "s1", 100)); // a repeat keeps the first outcome
+        PlayEvidence.Begin(tx, "user-1", "s2", 100, "m2", T0);
+        Assert.Equal(StopEvidence.Ineligible, PlayEvidence.Consume(tx, "user-1", "s2", null)); // first delivered while unlinked
+        Assert.Equal(StopEvidence.AlreadyConsumed, PlayEvidence.Consume(tx, "user-1", "s2", 100));
+        PlayEvidence.Begin(tx, "user-1", "s3", 100, "m3", T0);
+        Assert.Equal(StopEvidence.Evidence, PlayEvidence.Consume(tx, "user-1", "s3", 100));
+        Assert.Equal(new[] { "m3" }, PlayEvidence.After(tx, A, 0));
+        Assert.Empty(PlayEvidence.After(tx, new Scope("user-1", 200), 0));
+        tx.Commit();
+    }
+
+    // E-a (r76): a journal of an earlier build seeds evidence from its plays: a play whose stop was recorded is consumed.
+    [Fact]
+    public void AVersion5JournalSeedsPlayEvidenceFromItsPlays()
+    {
+        var db = _f.OpenUnmigrated();
+        Schema.Migrate(db, 5);
+        using (var tx = db.Begin())
+        {
+            tx.Execute(@"INSERT INTO plays (id, server_user, account, item_id, session_id, route, state, action_id, generation, multi, created_at, updated_at)
+                VALUES ('p1', 'user-1', 100, 'm-done', 's-done', 'History', 'NotAttempted', 'a1', 1, 0, 5, 5),
+                       ('p2', 'user-1', 100, 'm-open', 's-open', 'History', 'NotAttempted', NULL, 1, 0, 6, 6)");
+            tx.Commit();
+        }
+        Schema.Migrate(db);
+        using (var tx = db.Begin())
+        {
+            Assert.Equal(StopEvidence.AlreadyConsumed, PlayEvidence.Consume(tx, "user-1", "s-done", 100));
+            Assert.Equal(StopEvidence.Evidence, PlayEvidence.Consume(tx, "user-1", "s-open", 100));
+            Assert.Equal(new[] { "m-open" }, PlayEvidence.After(tx, A, 0));
+            tx.Commit();
+        }
+    }
+
+    // r72: a waiting title keeps its retry time across restarts and never starves the titles behind it; a new mark wakes it.
+    [Fact]
+    public void ADeferredTitleWaitsForItsDueTimeAndAMarkWakesIt()
+    {
+        var db = _f.Open();
+        using var tx = db.Begin();
+        ApplyDirty.Mark(tx, A, 1, T0);
+        ApplyDirty.Mark(tx, A, 2, T0);
+        ApplyDirty.Defer(tx, A, 1, T0, T0.AddHours(1));
+        Assert.Equal(new long[] { 2 }, ApplyDirty.Next(tx, A, T0, 10).Select(d => d.MediaId));
+        Assert.Equal(T0, ApplyDirty.EarliestDue(tx, A, T0)); // title 2 is due: run again now (r79)
+        Assert.Equal(new long[] { 1, 2 }, ApplyDirty.Next(tx, A, T0.AddHours(1), 10).Select(d => d.MediaId));
+        Assert.True(ApplyDirty.Clear(tx, A, 2, T0));
+        Assert.Equal(T0.AddHours(1), ApplyDirty.EarliestDue(tx, A, T0)); // only the waiting one: its retry time
+        ApplyDirty.Mark(tx, A, 1, T0.AddMinutes(1)); // an MP change: due now
+        ApplyDirty.Defer(tx, A, 1, T0, T0.AddHours(2)); // a pass that read the older mark cannot defer the newer one
+        Assert.Contains(ApplyDirty.Next(tx, A, T0.AddMinutes(1), 10), d => d.MediaId == 1);
+        Assert.Equal(T0.AddMinutes(1), ApplyDirty.EarliestDue(tx, A, T0.AddMinutes(1)));
+        Assert.True(ApplyDirty.Clear(tx, A, 1, T0.AddMinutes(1)));
+        Assert.Null(ApplyDirty.EarliestDue(tx, A, T0.AddMinutes(1)));
+        tx.Commit();
     }
 }

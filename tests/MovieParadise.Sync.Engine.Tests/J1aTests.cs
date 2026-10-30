@@ -494,7 +494,11 @@ public class J1aTests : IDisposable
         var jellyfin = In(tx => UserSettings.Read(tx, "u1", HostProfile.Jellyfin));
         var emby = In(tx => UserSettings.Read(tx, "u1", HostProfile.Emby));
         Assert.Equal((false, false, true), (jellyfin.ResumeToServer, jellyfin.ToWatch, jellyfin.RatingsToServer!.Value));
-        Assert.Equal((true, true, false), (emby.ResumeToServer, emby.ToWatch, emby.RatingsToServer!.Value));
+        // Emby (Phase E design v11): resume out off whatever is stored (P-4 revised), ratings off until P-12.
+        Assert.Equal((false, true, false), (emby.ResumeToServer, emby.ToWatch, emby.RatingsToServer!.Value));
+        Settings(new UserSettings { RatingsToServer = true });
+        Assert.False(In(tx => UserSettings.Read(tx, "u1", HostProfile.Emby)).RatingsToServer!.Value);
+        Assert.True(In(tx => UserSettings.Read(tx, "u1", HostProfile.Jellyfin)).RatingsToServer!.Value);
         Assert.True(In(tx => UserSettings.Read(tx, "nobody", HostProfile.Jellyfin)).ServerToMp);
     }
 
@@ -682,5 +686,247 @@ public class J1aTests : IDisposable
         Assert.Empty(In(tx => Actions.Open(tx, A, 10)));
         Assert.Empty(In(tx => tx.Query("SELECT 1 FROM plays")));
         Assert.Equal("unidentified_play", Assert.Single(In(tx => Conflicts.Open(tx, A, 10))).Kind);
+    }
+
+    // ---- Phase E design v11, E-a: watch evidence is an explicit played operation or a completed stop of an owned play ----
+
+    private void Start(ServerItemView item, string session) => _intake.OnPlayback(new PlaybackEvent
+    {
+        Kind = PlaybackEventKind.Started, UserId = "u1", ItemId = item.ItemId, PlaySessionId = session, DurationMs = 2_400_000, At = _now, Item = item,
+    });
+
+    private void Stop(ServerItemView item, string session, bool complete = true) => _intake.OnPlayback(new PlaybackEvent
+    {
+        Kind = PlaybackEventKind.Stopped, UserId = "u1", ItemId = item.ItemId, PlaySessionId = session, PositionMs = complete ? 2_400_000 : 240_000,
+        DurationMs = 2_400_000, PlayedToCompletion = complete, At = _now, Item = item,
+    });
+
+    private void Relink(long account = 77) => In(tx =>
+    {
+        var rec = new ConnectionRecord
+        {
+            State = ConnectionState.Linked, Account = account, AccessToken = "a" + account, RefreshToken = "r" + account, AccessExpiresAt = T0.AddDays(30),
+            Scope = "library:read library:write scrobble:write", Username = "someone",
+        };
+        LinkTransition.Apply(tx, "u1", rec, _now);
+        _link = rec.Binding;
+        return 0;
+    });
+
+    /// <summary>The frozen removal is still sent: nothing since was evidence of a newer watch.</summary>
+    private async Task AssertTheRemovalIsSent(OutboxEntry removal)
+    {
+        _h.Then(HttpStatusCode.OK, Items(Item(0, "ok")));
+        await Run();
+        Assert.Contains("/v1/sync/watched/remove", Paths());
+        Assert.Equal(Outbox.Done, StateOf(removal.Request.Id));
+    }
+
+    // r73 #1: a favorite callback that carries played=1 from a record another item changed is no watch of this item.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AFavoriteCallbackCarryingPlayedNeverCancelsARemoval(bool frozen)
+    {
+        Setup(MovieTitle(5, 550));
+        Unwatch();
+        if (frozen)
+        {
+            await Plan();
+        }
+        _now = T0.AddMinutes(1);
+        Save(SaveReason.UpdateUserRating, new ServerUserData { Played = true, IsFavorite = true });
+        Assert.NotEqual(Actions.Dropped, Unplayed());
+        await Plan();
+        await AssertTheRemovalIsSent(Removal());
+    }
+
+    // r74 #1: an incomplete stop whose PlaybackFinished save keeps an existing played bit is no watch.
+    [Fact]
+    public async Task AnIncompleteStopKeepingThePlayedBitNeverCancelsARemoval()
+    {
+        Setup(MovieTitle(5, 550));
+        Unwatch();
+        await Plan();
+        var removal = Removal();
+        _now = T0.AddMinutes(1);
+        Start(Movie(), "s5");
+        Save(SaveReason.PlaybackFinished, new ServerUserData { Played = true });
+        Stop(Movie(), "s5", complete: false);
+        await AssertTheRemovalIsSent(removal);
+    }
+
+    // E-e: a toggle whose versions name different titles is observed, reported once, never exported, and no evidence.
+    [Fact]
+    public async Task AToggleWhoseVersionsDisagreeIsNoEvidenceAndNeverExported()
+    {
+        Setup(MovieTitle(5, 550));
+        Unwatch();
+        await Plan();
+        var removal = Removal();
+        _now = T0.AddMinutes(1);
+        _intake.OnUserData(new UserDataSaved
+        {
+            UserId = "u1", ItemId = "m1", Reason = SaveReason.TogglePlayed, Data = new ServerUserData { Played = true }, At = _now, Item = Movie(),
+            VersionsDisagree = true,
+        });
+        Assert.DoesNotContain(In(tx => Actions.Open(tx, A, 10)), a => a.Kind == ActionKinds.Played);
+        Assert.Equal("versions_disagree", Assert.Single(In(tx => Conflicts.Open(tx, A, 10))).Kind);
+        await AssertTheRemovalIsSent(removal);
+    }
+
+    // r74 #2: a completed playback while reporting is off is still evidence: the frozen removal is retired, nothing is sent.
+    [Fact]
+    public async Task ACompletedPlayWhileReportingIsOffRetiresTheRemoval()
+    {
+        Setup(MovieTitle(5, 550));
+        Unwatch();
+        await Plan();
+        var removal = Removal();
+        Settings(new UserSettings { ServerToMp = false });
+        _now = T0.AddMinutes(1);
+        Play(Movie(), "s9");
+        Assert.DoesNotContain(In(tx => Actions.Open(tx, A, 10)), a => a.Kind != ActionKinds.Unplayed); // evidence is not an export
+        Settings(new UserSettings());
+        await Run();
+        Assert.Empty(Paths());
+        Assert.Equal(Outbox.Retired, StateOf(removal.Request.Id));
+    }
+
+    // r76: a completed stop of a play whose start was never observed while linked is no evidence (and stays a review).
+    [Fact]
+    public async Task AStopWithoutAnObservedStartLeavesTheRemoval()
+    {
+        Setup(MovieTitle(5, 550));
+        Unwatch();
+        await Plan();
+        var removal = Removal();
+        _now = T0.AddMinutes(1);
+        Stop(Movie(), "s-unseen");
+        Assert.Equal("unidentified_play", Assert.Single(In(tx => Conflicts.Open(tx, A, 10))).Kind);
+        await AssertTheRemovalIsSent(removal);
+    }
+
+    // r75 #1: a stop recorded as evidence while reporting was off, delivered again after a newer removal, is not newer evidence.
+    [Fact]
+    public async Task ARepeatedStopNeverCancelsALaterRemoval()
+    {
+        Setup(MovieTitle(5, 550));
+        Settings(new UserSettings { ServerToMp = false });
+        Play(Movie(), "s1");
+        Settings(new UserSettings());
+        _now = T0.AddMinutes(1);
+        Unwatch();
+        await Plan();
+        var removal = Removal();
+        _now = T0.AddMinutes(2);
+        Stop(Movie(), "s1");
+        Build(); // a restart
+        Stop(Movie(), "s1");
+        await AssertTheRemovalIsSent(removal);
+    }
+
+    // r76, r77: the first delivery of a stop decides, whatever the link state; a later relink never turns a repeat into evidence.
+    [Theory]
+    [InlineData("unlinked-whole-play", false)]
+    [InlineData("linked-start-unlinked-stop", false)]
+    [InlineData("linked-start-unlinked-stop", true)]
+    [InlineData("another-account", false)]
+    public async Task AStopFirstSeenOutsideItsOwnersLinkNeverBecomesEvidence(string sequence, bool reportingOffAtStart)
+    {
+        Setup(MovieTitle(5, 550));
+        if (reportingOffAtStart)
+        {
+            Settings(new UserSettings { ServerToMp = false });
+        }
+        switch (sequence)
+        {
+            case "unlinked-whole-play":
+                In(tx => LinkTransition.Unlink(tx, "u1", _now));
+                Play(Movie(), "s1");
+                Relink();
+                break;
+            case "linked-start-unlinked-stop":
+                Start(Movie(), "s1");
+                In(tx => LinkTransition.Unlink(tx, "u1", _now));
+                Stop(Movie(), "s1");
+                Relink();
+                break;
+            default:
+                Start(Movie(), "s1");
+                Relink(88); // another account: the play stays 77's
+                Stop(Movie(), "s1");
+                Relink(77);
+                Replicate(MovieTitle(5, 550)); // the account change dropped 77's replica
+                break;
+        }
+        Settings(new UserSettings());
+        Build();
+        _now = T0.AddMinutes(1);
+        Unwatch();
+        await Plan();
+        var removal = Removal();
+        Settings(new UserSettings { ServerToMp = false });
+        Stop(Movie(), "s1"); // the same stop again
+        Build(); // a restart
+        Stop(Movie(), "s1");
+        Settings(new UserSettings());
+        Assert.Empty(In(tx => PlayEvidence.After(tx, A, 0)));
+        await AssertTheRemovalIsSent(removal);
+    }
+
+    // r79 #1: a start first seen under A with reporting off, repeated after a relink to another account, stays A's play.
+    [Fact]
+    public void AStartRepeatedAfterARelinkStaysItsOwnersPlay()
+    {
+        Setup(MovieTitle(5, 550));
+        Settings(new UserSettings { ServerToMp = false });
+        Start(Movie(), "s1");
+        Settings(new UserSettings());
+        Relink(88);
+        Start(Movie(), "s1"); // the same start delivered again, now linked to 88
+        Stop(Movie(), "s1");
+        Assert.Equal(0L, In(tx => tx.Query("SELECT COUNT(*) FROM plays WHERE account = 88")[0].Long(0)));
+        Assert.Equal(0L, In(tx => tx.Query("SELECT COUNT(*) FROM actions WHERE account = 88")[0].Long(0)));
+        Assert.Equal(77L, In(tx => PlayEvidence.OwnerOf(tx, "u1", "s1")));
+    }
+
+    // r79 #2: a "mark played" on an item a shared record already made look played is still the person's watch.
+    [Fact]
+    public async Task AnExplicitPlayedOperationAfterDriftRetiresAFrozenRemoval()
+    {
+        Setup(MovieTitle(5, 550));
+        Unwatch();
+        await Plan();
+        var removal = Removal();
+        _now = T0.AddMinutes(1);
+        Save(SaveReason.UpdateUserRating, new ServerUserData { Played = true, IsFavorite = true }); // the drift, seen through a favorite
+        _now = T0.AddMinutes(2);
+        Save(SaveReason.TogglePlayed, new ServerUserData { Played = true, IsFavorite = true }); // the person marks it played
+        _h.Then(HttpStatusCode.OK, Items(Item(0, "ok")));
+        await Run();
+        Assert.DoesNotContain("/v1/sync/watched/remove", Paths());
+        Assert.Equal(Outbox.Retired, StateOf(removal.Request.Id));
+    }
+
+    // r80: a rating-only UpdateUserData save carrying an unchanged played bit (drifted in by an import) is no watch.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ARatingEditCarryingAnUnchangedPlayedBitNeverCancelsARemoval(bool frozen)
+    {
+        Setup(MovieTitle(5, 550));
+        Unwatch();
+        if (frozen)
+        {
+            await Plan();
+        }
+        _now = T0.AddMinutes(1);
+        Save(SaveReason.Import, new ServerUserData { Played = true }); // observed, never evidence
+        _now = T0.AddMinutes(2);
+        Save(SaveReason.UpdateUserData, new ServerUserData { Played = true, Rating = 8 }); // only the rating changed
+        Assert.NotEqual(Actions.Dropped, Unplayed());
+        await Plan();
+        await AssertTheRemovalIsSent(Removal());
     }
 }

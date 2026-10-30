@@ -978,6 +978,16 @@ namespace MovieParadise.Sync.Persistence
             return id;
         }
 
+        /// <summary>One open report per item and kind (a repeated cause adds nothing while the first is open).</summary>
+        public static void AddOnce(ISqlTransaction tx, Scope s, string itemKey, string kind, string detailJson, DateTimeOffset now)
+        {
+            if (tx.Query("SELECT 1 FROM conflicts WHERE server_user = $1 AND account = $2 AND item_key = $3 AND kind = $4 AND resolved_at IS NULL LIMIT 1",
+                s.ServerUser, s.Account, itemKey, kind).Count == 0)
+            {
+                Add(tx, s, itemKey, kind, detailJson, now);
+            }
+        }
+
         public static IReadOnlyList<(string Id, string ItemKey, string Kind, string Detail)> Open(ISqlTransaction tx, Scope s, int limit)
         {
             var list = new List<(string, string, string, string)>();
@@ -1077,13 +1087,18 @@ namespace MovieParadise.Sync.Persistence
     /// </summary>
     public static class PendingApplications
     {
+        /// <summary>
+        /// Records an application before its save. A played application that projects the watched summary also carries the
+        /// MP summary applied and the server summary expected after the save (E-b): they finalize with the watched pair.
+        /// </summary>
         public static Guid Add(ISqlTransaction tx, Scope s, string itemId, string field, string? preimage, string? expected, DateTimeOffset now,
-            string? itemKey = null, string? mpValue = null, string? targetKey = null)
+            string? itemKey = null, string? mpValue = null, string? targetKey = null, string? summaryMp = null, string? summaryExpected = null)
         {
             var id = Guid.NewGuid();
-            tx.Execute(@"INSERT INTO pending_applications (id, server_user, account, item_id, field, preimage, expected, created_at, created_tick, item_key, mp_value, target_key)
-                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)", id.ToString("N"), s.ServerUser, s.Account, itemId, field, preimage, expected,
-                Time.ToMs(now), Ticks.Next(tx), itemKey, mpValue, targetKey);
+            tx.Execute(@"INSERT INTO pending_applications (id, server_user, account, item_id, field, preimage, expected, created_at, created_tick, item_key, mp_value,
+                target_key, summary_mp, summary_expected) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)",
+                id.ToString("N"), s.ServerUser, s.Account, itemId, field, preimage, expected, Time.ToMs(now), Ticks.Next(tx), itemKey, mpValue, targetKey,
+                summaryMp, summaryExpected);
             return id;
         }
 
@@ -1099,6 +1114,7 @@ namespace MovieParadise.Sync.Persistence
             public string? TargetKey;
             public long CreatedTick;
             public bool Acknowledged;
+            public string? SummaryExpected;
         }
 
         /// <summary>
@@ -1118,13 +1134,13 @@ namespace MovieParadise.Sync.Persistence
         public static IReadOnlyList<Pending> Older(ISqlTransaction tx, Scope s, DateTimeOffset before)
         {
             var list = new List<Pending>();
-            foreach (var r in tx.Query(@"SELECT id, item_id, field, expected, item_key, mp_value, target_key, created_tick, acknowledged_at FROM pending_applications
-                WHERE server_user = $1 AND account = $2 AND created_at < $3 ORDER BY created_at, rowid", s.ServerUser, s.Account, Time.ToMs(before)))
+            foreach (var r in tx.Query(@"SELECT id, item_id, field, expected, item_key, mp_value, target_key, created_tick, acknowledged_at, summary_expected
+                FROM pending_applications WHERE server_user = $1 AND account = $2 AND created_at < $3 ORDER BY created_at, rowid", s.ServerUser, s.Account, Time.ToMs(before)))
             {
                 list.Add(new Pending
                 {
                     Id = Guid.ParseExact(r.Text(0)!, "N"), ItemId = r.Text(1)!, Field = r.Text(2)!, Expected = r.Text(3), ItemKey = r.Text(4),
-                    MpValue = r.Text(5), TargetKey = r.Text(6), CreatedTick = r.Long(7)!.Value, Acknowledged = !r.IsNull(8),
+                    MpValue = r.Text(5), TargetKey = r.Text(6), CreatedTick = r.Long(7)!.Value, Acknowledged = !r.IsNull(8), SummaryExpected = r.Text(9),
                 });
             }
             return list;

@@ -73,17 +73,26 @@ namespace MovieParadise.Sync.Engine
             {
                 return; // progress, pause and resume are live scrobbles only (step 7), never journaled
             }
+            RecordEvidence(e);
             var gate = _host.TraktState(e.UserId);
             using (var tx = _db.Begin())
             {
                 var (conn, export) = Standing(tx, e.UserId);
+                if (conn != null && e.Kind == PlaybackEventKind.Started && e.PlaySessionId.Length > 0)
+                {
+                    // The play's owner, in every linked state (reporting off and P-6 included), under the SAME connection snapshot
+                    // as the play's creation below (r79): a repeated start after a relink never makes it another account's.
+                    PlayEvidence.Begin(tx, e.UserId, e.PlaySessionId, conn.Account, e.ItemId, e.At);
+                }
                 if (conn == null || !export || !TraktRules.SyncAllowed(gate))
                 {
-                    return; // observe only: a play is never journaled while unlinked or reporting is off
+                    tx.Commit(); // observe only: a play is never journaled while unlinked or reporting is off (its owner is kept)
+                    return;
                 }
-                var owner = Plays.OwnerOf(tx, e.UserId, e.PlaySessionId);
+                var owner = PlayEvidence.OwnerOf(tx, e.UserId, e.PlaySessionId) ?? Plays.OwnerOf(tx, e.UserId, e.PlaySessionId);
                 if (owner != null && owner != conn.Account)
                 {
+                    tx.Commit();
                     return; // r38: the session began under another account's link; that account's work was fenced
                 }
                 var scope = new Scope(e.UserId, conn.Account);
@@ -93,7 +102,7 @@ namespace MovieParadise.Sync.Engine
                 {
                     // A play is made only at a start observed under the current link (r65): a stop this journal never saw start
                     // (begun before the link, while unlinked, or a late repeat) is reported for review, never a watch.
-                    if (e.PlayedToCompletion || (e.DurationMs > 0 && e.PositionMs * 10 >= e.DurationMs * 9))
+                    if (IsWatch(e))
                     {
                         Conflicts.Add(tx, scope, e.ItemId, "unidentified_play", Json(new Dictionary<string, object?> { ["v"] = 1, ["session"] = e.PlaySessionId }), e.At);
                         tx.Commit();
@@ -104,6 +113,33 @@ namespace MovieParadise.Sync.Engine
                 if (e.Kind == PlaybackEventKind.Stopped && !RecordStop(tx, scope, play, e))
                 {
                     return; // nothing to journal for this stop (or a repeated stop): roll back
+                }
+                tx.Commit();
+            }
+        }
+
+        /// <summary>A watch by the API's own rule: completed, or stopped at 90% or more.</summary>
+        private static bool IsWatch(PlaybackEvent e) => e.PlayedToCompletion || (e.DurationMs > 0 && e.PositionMs * 10 >= e.DurationMs * 9);
+
+        /// <summary>
+        /// A watch stop's evidence (Phase E design v11, E-a), in its own transaction before every early exit, so a later rollback
+        /// of the stop's journaling never undoes it (r78): the first watch stop of a known play (its owner recorded at its start,
+        /// below) consumes its row whatever the link state, and only while linked to that owner is it watch evidence, which
+        /// makes a waiting unwatch obsolete. Evidence is not an export: the play itself is journaled below, exactly as before.
+        /// </summary>
+        private void RecordEvidence(PlaybackEvent e)
+        {
+            if (e.Kind != PlaybackEventKind.Stopped || e.PlaySessionId.Length == 0 || !IsWatch(e))
+            {
+                return;
+            }
+            using (var tx = _db.Begin())
+            {
+                var conn = SqlConnectionStore.Load(tx, e.UserId);
+                var linked = conn == null || conn.State == ConnectionState.Unlinked ? (long?)null : conn.Account;
+                if (PlayEvidence.Consume(tx, e.UserId, e.PlaySessionId, linked) == StopEvidence.Evidence)
+                {
+                    Actions.Supersede(tx, new Scope(e.UserId, linked!.Value), ActionKinds.Unplayed, e.ItemId, e.At);
                 }
                 tx.Commit();
             }
@@ -154,7 +190,7 @@ namespace MovieParadise.Sync.Engine
                 payloads.Add(CompletionPayload(e, e.Item.Ids, null));
             }
             // A watch by the API's own rule (completed, or stopped at 90% or more); a scrobble stop short of it is no watch.
-            var watch = e.PlayedToCompletion || (e.DurationMs > 0 && e.PositionMs * 10 >= e.DurationMs * 9);
+            var watch = IsWatch(e);
             string? first = null;
             foreach (var p in payloads)
             {
@@ -207,6 +243,14 @@ namespace MovieParadise.Sync.Engine
                     {
                         return null; // playback saves are evidence only; Import and unknown reasons never export
                     }
+                    if (IsMulti(e.Item) || e.VersionsDisagree)
+                    {
+                        // E-c: a multi-episode file never sends anything; E-e: versions naming different titles cannot say which
+                        // one was marked. Observed, reported once, never exported.
+                        Conflicts.AddOnce(tx, scope!.Value, e.ItemId, IsMulti(e.Item) ? "unsupported_multi_episode" : "versions_disagree",
+                            Json(new Dictionary<string, object?> { ["v"] = 1, ["reason"] = e.Reason.ToString() }), e.At);
+                        return null;
+                    }
                     var at = d.Played ? (d.LastPlayedDate ?? e.At) : e.At;
                     return (d.Played ? ActionKinds.Played : ActionKinds.Unplayed, new Dictionary<string, object?> { ["at"] = at.ToString("o", CultureInfo.InvariantCulture) });
                 });
@@ -247,14 +291,16 @@ namespace MovieParadise.Sync.Engine
             {
                 PendingApplications.AcknowledgeIds(tx, scope.Value, e.Applications, e.ItemId, field, e.At);
             }
-            if (scope != null && !own && field == "played" && value == "1")
-            {
-                // Played again by the user, by any path (a playback save included): a waiting unwatch is obsolete (r38).
-                Actions.Supersede(tx, scope.Value, ActionKinds.Unplayed, e.ItemId, e.At);
-            }
+            // Watch evidence comes only from an explicit played operation (Phase E design v11, E-a): any other save carrying
+            // played=1 (a favorite toggle, an import, a playback save keeping the bit on an incomplete stop) may only show a
+            // record another item changed. A completed playback is evidence through RecordEvidence.
+            var evidence = !own && field == "played" && PlayedOperation(e);
+            // Only a toggle is the person's played intent whatever the stored bit (r80): a generic UpdateUserData save (Jellyfin's
+            // numeric rating edit included) is evidence only when it actually changes the played value.
+            var toggle = evidence && e.Reason == SaveReason.TogglePlayed;
             if (!seen)
             {
-                if (!own && field == "played" && e.Reason == SaveReason.TogglePlayed)
+                if (toggle)
                 {
                     // An explicit toggle is the person's action now: a toggle always flips (J1a #4).
                     previous = value == "1" ? "0" : "1";
@@ -274,6 +320,17 @@ namespace MovieParadise.Sync.Engine
             }
             else if (string.Equals(previous, value, StringComparison.Ordinal))
             {
+                if (toggle && value == "1")
+                {
+                    // A "mark played" on an item that already looked played (Emby saves it whatever the stored bit, and a shared
+                    // record may have drifted it): still the person's watch, as evidence (r79), and a waiting unwatch is obsolete.
+                    ObservedFields.Put(tx, e.UserId, e.ItemId, field, value, PlayedProvenance.NonExportable, e.At, change: true);
+                    if (scope != null)
+                    {
+                        Actions.Supersede(tx, scope.Value, ActionKinds.Unplayed, e.ItemId, e.At);
+                    }
+                    return;
+                }
                 if (reobserve)
                 {
                     // The same value, but another operation stored it: a new observation identity, never exported.
@@ -281,11 +338,17 @@ namespace MovieParadise.Sync.Engine
                 }
                 return;
             }
+            if (scope != null && evidence && value == "1")
+            {
+                // Played again by the person (a real change): a waiting unwatch is obsolete (r38).
+                Actions.Supersede(tx, scope.Value, ActionKinds.Unplayed, e.ItemId, e.At);
+            }
             var provenance = ProvenanceRules.Classify(atLink: false, e.Reason, own, blocked);
             var action = own || scope == null || !ProvenanceRules.Exportable(provenance) ? null : eligible(previous, value);
             // A save that was not ours replaced a different value: a CHANGE, exportable or not (J1a #3 weighs it).
+            // Played is a change (weighed by the unwatch classifier) only from a played operation; other saves refresh the value.
             var obsTick = ObservedFields.Put(tx, e.UserId, e.ItemId, field, value, action == null ? PlayedProvenance.NonExportable : provenance, e.At,
-                change: !own);
+                change: !own && (field != "played" || evidence));
             if (action == null)
             {
                 return; // a first sighting is not a change; ours, ineligible and non-exportable changes are only observed
@@ -363,6 +426,10 @@ namespace MovieParadise.Sync.Engine
             }
             return true;
         }
+
+        /// <summary>An explicit played operation of the person, unless its versions disagree (E-a, E-e).</summary>
+        private static bool PlayedOperation(UserDataSaved e) =>
+            (e.Reason == SaveReason.TogglePlayed || e.Reason == SaveReason.UpdateUserData) && !e.VersionsDisagree;
 
         public static bool IsMulti(ServerItemView item) =>
             item.Kind == ServerItemKind.Episode && item.Number != null && item.NumberEnd != null && item.NumberEnd > item.Number;
