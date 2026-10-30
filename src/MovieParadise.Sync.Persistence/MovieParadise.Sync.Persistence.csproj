@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- The plugin's journal: schema, migrations and repositories over a minimal SQL session the hosts implement on
+       their own SQLite (Jellyfin: Microsoft.Data.Sqlite; Emby: SQLitePCL.pretty). netstandard2.0, no driver. -->
+  <PropertyGroup>
+    <TargetFramework>netstandard2.0</TargetFramework>
+    <RootNamespace>MovieParadise.Sync.Persistence</RootNamespace>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="System.Text.Json" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="../MovieParadise.Sync.Core/MovieParadise.Sync.Core.csproj" />
+    <ProjectReference Include="../MovieParadise.Sync.Api/MovieParadise.Sync.Api.csproj" />
+  </ItemGroup>
+</Project>

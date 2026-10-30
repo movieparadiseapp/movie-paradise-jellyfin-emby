@@ -432,3 +432,23 @@ public class OutboxAndOutcomeTests
         Assert.Equal(Core.CompletionOutcome.Refused, CompletionOutcomes.FromHistoryItem(Answer(403, "{\"error\":{\"code\":\"integration_released\",\"message\":\"x\"}}"), 0));
     }
 }
+
+public class RefreshKeepsTheLinkTests
+{
+    [Fact]
+    public async Task ARefreshKeepsTheAccountFamilyAndGeneration()
+    {
+        var t0 = new DateTimeOffset(2026, 10, 30, 12, 0, 0, TimeSpan.Zero);
+        var store = new MemoryStore
+        {
+            Record = new ConnectionRecord
+            {
+                State = ConnectionState.Linked, AccessToken = "a1", RefreshToken = "r1", AccessExpiresAt = t0, Account = 77, Family = 9001, Generation = 4,
+            },
+        };
+        var h = new FakeHandler().Then(HttpStatusCode.OK, "{\"access_token\":\"a2\",\"expires_in\":900,\"refresh_token\":\"r2\"}");
+        var c = new TokenCoordinator(store, new PlatformTransport(new HttpClient(h), new Uri("https://developer-api.example/"), "t"), "c", "https://developer-api.example", () => t0);
+        await c.AccessTokenAsync(false, CancellationToken.None);
+        Assert.Equal((77L, 9001L, 4L, "r2"), (store.Record!.Account, store.Record.Family, store.Record.Generation, store.Record.RefreshToken));
+    }
+}

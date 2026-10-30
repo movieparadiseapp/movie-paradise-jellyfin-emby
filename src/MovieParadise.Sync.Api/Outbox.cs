@@ -34,7 +34,7 @@ namespace MovieParadise.Sync.Api
 
         public string IdempotencyKey { get; }
 
-        /// <summary>The connection (OAuth family) it was made for: a relink starts a new family, whose requests are new.</summary>
+        /// <summary>The link generation it was made for (<see cref="ConnectionRecord.Generation"/>): never replayed under another.</summary>
         public long CredentialFamily { get; }
 
         public DateTimeOffset CreatedAt { get; }

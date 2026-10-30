@@ -29,6 +29,19 @@ namespace MovieParadise.Sync.Api
         /// <summary>The Movie Paradise username, shown before sync is enabled.</summary>
         public string Username { get; set; } = "";
 
+        /// <summary>The Movie Paradise account behind the link (GET /v1/me "id"): every journal row of the link is owned by it.</summary>
+        public long Account { get; set; }
+
+        /// <summary>The OAuth family (GET /v1/me "credential.id"), for diagnostics; a refresh keeps it.</summary>
+        public long Family { get; set; }
+
+        /// <summary>
+        /// The link's local generation, assigned by the journal's link transition before the first API call (a new
+        /// device-code link increments it; a refresh keeps it). Write receipts are per token, so a request frozen
+        /// under one generation is never replayed under another: it is reconciled instead.
+        /// </summary>
+        public long Generation { get; set; }
+
         public ConnectionRecord Copy() => (ConnectionRecord)MemberwiseClone();
     }
 
