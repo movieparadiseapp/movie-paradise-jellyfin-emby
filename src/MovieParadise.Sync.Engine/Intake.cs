@@ -88,8 +88,19 @@ namespace MovieParadise.Sync.Engine
                 }
                 var scope = new Scope(e.UserId, conn.Account);
                 Discovered(tx, scope, e.Item, e.At);
-                var play = Plays.Get(tx, scope, e.PlaySessionId) ?? Plays.Start(tx, scope, e.ItemId, e.PlaySessionId,
-                    RouteAtStart(e.UserId, e.Item), conn.Generation, IsMulti(e.Item), e.At);
+                var play = Plays.Get(tx, scope, e.PlaySessionId);
+                if (play == null && e.Kind == PlaybackEventKind.Stopped)
+                {
+                    // A play is made only at a start observed under the current link (r65): a stop this journal never saw start
+                    // (begun before the link, while unlinked, or a late repeat) is reported for review, never a watch.
+                    if (e.PlayedToCompletion || (e.DurationMs > 0 && e.PositionMs * 10 >= e.DurationMs * 9))
+                    {
+                        Conflicts.Add(tx, scope, e.ItemId, "unidentified_play", Json(new Dictionary<string, object?> { ["v"] = 1, ["session"] = e.PlaySessionId }), e.At);
+                        tx.Commit();
+                    }
+                    return;
+                }
+                play = play ?? Plays.Start(tx, scope, e.ItemId, e.PlaySessionId, RouteAtStart(e.UserId, e.Item), conn.Generation, IsMulti(e.Item), e.At);
                 if (e.Kind == PlaybackEventKind.Stopped && !RecordStop(tx, scope, play, e))
                 {
                     return; // nothing to journal for this stop (or a repeated stop): roll back
@@ -353,7 +364,7 @@ namespace MovieParadise.Sync.Engine
             return true;
         }
 
-        internal static bool IsMulti(ServerItemView item) =>
+        public static bool IsMulti(ServerItemView item) =>
             item.Kind == ServerItemKind.Episode && item.Number != null && item.NumberEnd != null && item.NumberEnd > item.Number;
 
         internal static ServerItemRecord Record(ServerItemView v) => new ServerItemRecord

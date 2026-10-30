@@ -184,7 +184,8 @@ namespace MovieParadise.Sync.Engine
                 {
                     Settings = UserSettings.Read(tx, serverUser, _profile),
                     PendingReleases = ReleaseObligations.Of(tx, serverUser).Count,
-                    ReviewItems = Outbox.ForReview(tx, serverUser, 1000).Count(e => e.State == Outbox.Review),
+                    ReviewItems = Outbox.ForReview(tx, serverUser, 1000).Count(e => e.State == Outbox.Review)
+                        + (int)tx.Query("SELECT COUNT(*) FROM conflicts WHERE server_user = $1 AND resolved_at IS NULL", serverUser)[0].Long(0)!.Value,
                     BaselineCount = (int)tx.Query("SELECT COUNT(*) FROM item_classification WHERE server_user = $1 AND class = $2",
                         serverUser, PlayedProvenance.Baseline.ToString())[0].Long(0)!.Value,
                     Username = conn?.Username,
@@ -214,6 +215,36 @@ namespace MovieParadise.Sync.Engine
                 status.LastPassOutcome = loop.LastPassOutcome;
             }
             return status;
+        }
+
+        /// <summary>
+        /// A finished playback the host cannot identify (r65: its client gave no play id, so its start, repeats and later plays
+        /// cannot be told apart): journaled for the person to review, never sent.
+        /// </summary>
+        public void ReportUnidentifiedPlay(string serverUser, ServerItemView item)
+        {
+            In(tx =>
+            {
+                var conn = SqlConnectionStore.Load(tx, serverUser);
+                if (conn != null && conn.State != ConnectionState.Unlinked)
+                {
+                    Conflicts.Add(tx, new Scope(serverUser, conn.Account), item.ItemId, "unidentified_play",
+                        System.Text.Json.JsonSerializer.Serialize(new Dictionary<string, object?> { ["v"] = 1, ["item"] = item.ItemId }), _now());
+                }
+                return 0;
+            });
+        }
+
+        /// <summary>Server users with a stored connection (the hosts observe new items for them).</summary>
+        public IReadOnlyList<string> ConnectedUsers() => In(tx => RuntimeOwners.Connected(tx));
+
+        /// <summary>Wakes every user with a stored connection (a host's "sync now").</summary>
+        public void WakeAll()
+        {
+            foreach (var user in ConnectedUsers())
+            {
+                Wake(user);
+            }
         }
 
         /// <summary>The number of completed loop iterations of the user (tests wait on it).</summary>

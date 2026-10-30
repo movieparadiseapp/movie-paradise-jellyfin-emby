@@ -3,6 +3,7 @@ using Microsoft.Data.Sqlite;
 using MovieParadise.Sync.Api;
 using MovieParadise.Sync.Core;
 using MovieParadise.Sync.Persistence;
+using MovieParadise.Sync.Sqlite;
 using MovieParadise.Sync.TestSupport;
 using Xunit;
 
@@ -23,7 +24,7 @@ public class JournalTests : IDisposable
         Scope = "library:read library:write", Username = "u" + account, Account = account, Family = account * 10,
     };
 
-    private static long LinkNow(MsSqliteDatabase db, long account)
+    private static long LinkNow(SqliteJournal db, long account)
     {
         using var tx = db.Begin();
         var r = LinkTransition.Apply(tx, "user-1", Link(account), T0);
@@ -408,7 +409,7 @@ public class JournalTests : IDisposable
     [Fact]
     public void AVersion2JournalUpgradesInPlace()
     {
-        var db = new MsSqliteDatabase(_f.Path);
+        var db = new SqliteJournal(_f.Path, busyTimeoutSeconds: 3);
         Schema.Migrate(db, 2);
         using (var tx = db.Begin())
         {

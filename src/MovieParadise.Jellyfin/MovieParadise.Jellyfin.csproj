@@ -1,0 +1,35 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- Movie Paradise for Jellyfin (Phase J2): the host of the shared engine on Jellyfin 12.4. The engine ships as its own
+       DLLs beside this one (Jellyfin loads a plugin's separate assemblies; Emby gets one linked-source DLL instead: an
+       amendment to A-S1 recorded in the plan). Nothing of the server is shipped. -->
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <RootNamespace>MovieParadise.Jellyfin</RootNamespace>
+    <AssemblyName>MovieParadise.Jellyfin</AssemblyName>
+    <Version>7.0.0.0</Version>
+    <GenerateDocumentationFile>false</GenerateDocumentationFile>
+    <!-- This machine has no ASP.NET Core targeting pack installed; the SDK restores it from NuGet. -->
+    <AllowMissingPrunePackageData>true</AllowMissingPrunePackageData>
+    <!-- The OAuth client registered for this build ("oauth-apps media-server <app> jellyfin", P-10); empty: linking stays off
+         until the admin sets a development client in the plugin's settings. -->
+    <MovieParadiseClientId Condition="'$(MovieParadiseClientId)' == ''"></MovieParadiseClientId>
+  </PropertyGroup>
+  <ItemGroup>
+    <AssemblyMetadata Include="MovieParadiseClientId" Value="$(MovieParadiseClientId)" />
+    <InternalsVisibleTo Include="MovieParadise.Jellyfin.Tests" />
+  </ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="Jellyfin.Controller" ExcludeAssets="runtime" />
+    <PackageReference Include="Jellyfin.Model" ExcludeAssets="runtime" />
+  </ItemGroup>
+  <ItemGroup>
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+  </ItemGroup>
+  <ItemGroup>
+    <EmbeddedResource Include="Pages/config.html" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="../MovieParadise.Sync.Engine/MovieParadise.Sync.Engine.csproj" />
+    <ProjectReference Include="../MovieParadise.Sync.Sqlite/MovieParadise.Sync.Sqlite.csproj" />
+  </ItemGroup>
+</Project>

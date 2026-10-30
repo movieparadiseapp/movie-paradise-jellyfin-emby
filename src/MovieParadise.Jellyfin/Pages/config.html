@@ -1,0 +1,184 @@
+<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Movie Paradise</title></head>
+<body>
+<div id="MovieParadisePage" data-role="page" class="page type-interior pluginConfigurationPage" data-require="emby-input,emby-button,emby-checkbox">
+  <div data-role="content"><div class="content-primary">
+    <h2>Movie Paradise</h2>
+    <p>Each person on this server links their own Movie Paradise account. You start the link here; they approve it on movieparadise.app with the code shown.</p>
+    <p id="mpNoClient" style="display:none"><b>This build has no Movie Paradise app id.</b> Linking stays off until one is set below (development only) and the server is restarted.</p>
+
+    <h3>People on this server</h3>
+    <div id="mpUsers">Loading...</div>
+    <p><button is="emby-button" type="button" class="raised" id="mpSyncNow"><span>Sync everyone now</span></button></p>
+
+    <details>
+      <summary>Server settings</summary>
+      <form id="mpServerForm">
+        <p class="fieldDescription">These apply after the server is restarted.</p>
+        <div class="inputContainer"><input is="emby-input" type="text" id="mpLabel" label="Name shown in Movie Paradise (empty: the server's name)"></div>
+        <div class="inputContainer"><input is="emby-input" type="text" id="mpApiBase" label="Developer API address"></div>
+        <div class="inputContainer"><input is="emby-input" type="text" id="mpResource" label="API resource"></div>
+        <div class="inputContainer"><input is="emby-input" type="text" id="mpClient" label="App id override (development only)"></div>
+        <button is="emby-button" type="submit" class="raised button-submit"><span>Save</span></button>
+      </form>
+    </details>
+  </div></div>
+
+  <script type="text/javascript">
+    (function () {
+      var pluginId = '4e01fb82-c4ef-4559-bcce-92242853b351';
+      var page = document.getElementById('MovieParadisePage');
+      var timer = null;
+
+      // Jellyfin's JSON casing differs between versions: read keys in lower camel case.
+      function norm(v) {
+        if (Array.isArray(v)) { return v.map(norm); }
+        if (v && typeof v === 'object') {
+          var o = {};
+          Object.keys(v).forEach(function (k) { o[k.charAt(0).toLowerCase() + k.slice(1)] = norm(v[k]); });
+          return o;
+        }
+        return v;
+      }
+      function api(method, path, body) {
+        var req = { url: ApiClient.getUrl('MovieParadise/' + path), type: method, dataType: 'json' };
+        if (body !== undefined) { req.data = JSON.stringify(body); req.contentType = 'application/json'; }
+        return ApiClient.fetch(req).then(norm);
+      }
+      function el(tag, text, attrs) {
+        var e = document.createElement(tag);
+        if (text !== undefined && text !== null) { e.textContent = text; }
+        Object.keys(attrs || {}).forEach(function (k) { e.setAttribute(k, attrs[k]); });
+        return e;
+      }
+      function button(text, onClick) {
+        var b = el('button', text, { is: 'emby-button', type: 'button', 'class': 'raised' });
+        b.addEventListener('click', onClick);
+        return b;
+      }
+      var stateText = {
+        notLinked: 'Not linked', pending: 'Waiting for approval', linked: 'Linked', needsRelink: 'Needs to link again',
+        unlinked: 'Unlinked', failed: 'Link failed'
+      };
+      var failureText = {
+        webhook_connected: 'This account has a Jellyfin webhook in Movie Paradise. Remove it there, then link again.',
+        expired: 'The code expired before it was approved.', access_denied: 'The link was declined.',
+        restarted: 'The server restarted while the code was shown. Start again.',
+        account_unavailable: 'Movie Paradise could not be reached to finish the link. Start again.'
+      };
+      var switches = [
+        ['sync_enabled', 'Sync is on (off pauses both directions; nothing is lost)'],
+        ['server_to_mp', 'Report this server to Movie Paradise (off: only receive)'],
+        ['mp_to_server', 'Apply Movie Paradise to this server'],
+        ['ratings_to_server', 'Apply ratings to this server'],
+        ['unwatch_to_mp', 'Also remove watches in Movie Paradise when I mark something unwatched here']
+      ];
+
+      function render(data) {
+        document.getElementById('mpNoClient').style.display = data.clientConfigured ? 'none' : 'block';
+        var root = document.getElementById('mpUsers');
+        root.textContent = '';
+        var anyPending = false;
+        data.users.forEach(function (u) {
+          var s = u.status;
+          var card = el('div', null, { 'class': 'paperList', style: 'padding:1em;margin-bottom:1em' });
+          var state = s.state.charAt(0).toLowerCase() + s.state.slice(1);
+          card.appendChild(el('h4', u.name + ': ' + (stateText[state] || s.state) + (s.username ? ' (' + s.username + ')' : '')));
+          if (state === 'pending') {
+            anyPending = true;
+            card.appendChild(el('p', 'Go to ' + s.verificationUri + ' and enter this code:'));
+            card.appendChild(el('p', s.userCode, { style: 'font-size:2em;font-weight:bold;letter-spacing:0.1em' }));
+          }
+          if (state === 'failed' && s.failure) {
+            card.appendChild(el('p', failureText[s.failure] || ('The link did not finish (' + s.failure + ').')));
+          }
+          if (s.trakt !== 'Clear') {
+            card.appendChild(el('p', s.trakt === 'Blocked'
+              ? 'Trakt is connected for this user on this server. Unlink Trakt there to sync with Movie Paradise.'
+              : 'The Trakt plugin’s settings could not be read, so sync is held for this user.'));
+          }
+          var actions = el('div');
+          if (state === 'linked' || state === 'needsRelink') {
+            if (state === 'needsRelink') { actions.appendChild(button('Link again', function () { act('POST', u.id + '/Link'); })); }
+            actions.appendChild(button('Unlink', function () { act('POST', u.id + '/Unlink'); }));
+          } else if (data.clientConfigured) {
+            actions.appendChild(button(state === 'pending' ? 'New code' : 'Link', function () { act('POST', u.id + '/Link'); }));
+          }
+          card.appendChild(actions);
+          if (state === 'linked' || state === 'needsRelink' || state === 'unlinked') {
+            var form = el('div');
+            switches.forEach(function (sw) {
+              var label = el('label', null, { 'class': 'checkboxContainer' });
+              var box = el('input', null, { type: 'checkbox', is: 'emby-checkbox' });
+              box.checked = !!s.settings[sw[0]];
+              box.addEventListener('change', function () {
+                var next = Object.assign({}, s.settings);
+                next[sw[0]] = box.checked;
+                act('PUT', u.id + '/Settings', next);
+              });
+              label.appendChild(box);
+              label.appendChild(el('span', sw[1]));
+              form.appendChild(label);
+            });
+            card.appendChild(form);
+          }
+          if (state === 'linked' && s.baselineCount > 0) {
+            card.appendChild(el('p', s.baselineCount + ' items were already played here when this user linked. They are not sent unless you bring them in. '
+              + 'If these came from Trakt or another service, Movie Paradise may already have them, and watches you removed in Movie Paradise could come back.'));
+            card.appendChild(button('Bring my earlier watches from this server', function () { act('POST', u.id + '/BringEarlierWatches'); }));
+          }
+          var facts = [];
+          if (s.lastPassAt) { facts.push('Last sync: ' + new Date(s.lastPassAt).toLocaleString() + (s.lastPassOutcome && s.lastPassOutcome !== 'ok' ? ' (' + s.lastPassOutcome + ')' : '')); }
+          if (s.reviewItems > 0) { facts.push(s.reviewItems + ' items need a look in Movie Paradise'); }
+          if (s.pendingReleases > 0) { facts.push(s.pendingReleases + ' old connections are still being closed'); }
+          if (facts.length) { card.appendChild(el('p', facts.join('. ') + '.', { 'class': 'fieldDescription' })); }
+          root.appendChild(card);
+        });
+        if (timer) { clearTimeout(timer); timer = null; }
+        if (anyPending) { timer = setTimeout(load, 5000); }
+      }
+
+      function load() {
+        return api('GET', 'Status').then(render).catch(function () {
+          document.getElementById('mpUsers').textContent = 'Movie Paradise is starting. Reload in a moment.';
+        });
+      }
+      function act(method, path, body) {
+        Dashboard.showLoadingMsg();
+        return api(method, 'Users/' + path, body).then(function () { return load(); })
+          .catch(function () { Dashboard.alert('Movie Paradise could not do that now. Try again in a moment.'); })
+          .then(function () { Dashboard.hideLoadingMsg(); });
+      }
+
+      page.addEventListener('pageshow', function () {
+        ApiClient.getPluginConfiguration(pluginId).then(function (c) {
+          c = norm(c);
+          document.getElementById('mpLabel').value = c.label || '';
+          document.getElementById('mpApiBase').value = c.apiBase || '';
+          document.getElementById('mpResource').value = c.resource || '';
+          document.getElementById('mpClient').value = c.clientIdOverride || '';
+        });
+        load();
+      });
+      page.addEventListener('pagehide', function () { if (timer) { clearTimeout(timer); timer = null; } });
+      document.getElementById('mpSyncNow').addEventListener('click', function () {
+        ApiClient.fetch({ url: ApiClient.getUrl('MovieParadise/SyncNow'), type: 'POST' }).then(load);
+      });
+      document.getElementById('mpServerForm').addEventListener('submit', function (e) {
+        e.preventDefault();
+        Dashboard.showLoadingMsg();
+        ApiClient.getPluginConfiguration(pluginId).then(function (c) {
+          c.Label = document.getElementById('mpLabel').value.trim();
+          c.ApiBase = document.getElementById('mpApiBase').value.trim();
+          c.Resource = document.getElementById('mpResource').value.trim();
+          c.ClientIdOverride = document.getElementById('mpClient').value.trim();
+          return ApiClient.updatePluginConfiguration(pluginId, c);
+        }).then(function (r) { Dashboard.processPluginConfigurationUpdateResult(r); return load(); });
+        return false;
+      });
+    })();
+  </script>
+</div>
+</body>
+</html>

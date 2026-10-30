@@ -655,4 +655,32 @@ public class J1aTests : IDisposable
         Assert.Equal(Outbox.Pending, StateOf(removal.Request.Id));
         Assert.Equal(_now + OutboxRunner.BlockedWait, next);
     }
+
+    // ---- r65 ------------------------------------------------------------------------------------------------------
+
+    // A play is made only at a start observed under the current link: a finished stop the journal never saw start (begun
+    // while unlinked, or a late repeat after a relink) is reported for review, never a watch.
+    [Fact]
+    public void AStopWithoutAnObservedStartIsReportedNeverAWatch()
+    {
+        Setup(MovieTitle(5, 550, "{\"library\":{\"status\":null,\"favorite\":false,\"rating\":null}}"));
+        In(tx => LinkTransition.Unlink(tx, "u1", _now));
+        Play(Movie(), "s1"); // the whole play while unlinked: nothing journaled
+        In(tx =>
+        {
+            LinkTransition.Apply(tx, "u1", new ConnectionRecord
+            {
+                State = ConnectionState.Linked, Account = 77, AccessToken = "a2", RefreshToken = "r2", AccessExpiresAt = T0.AddDays(30), Scope = "library:read", Username = "x",
+            }, _now);
+            return 0;
+        });
+        _intake.OnPlayback(new PlaybackEvent
+        {
+            Kind = PlaybackEventKind.Stopped, UserId = "u1", ItemId = "m1", PlaySessionId = "s1", PositionMs = 2_400_000, DurationMs = 2_400_000,
+            PlayedToCompletion = true, At = _now, Item = Movie(),
+        }); // a late repeat of its stop, now linked
+        Assert.Empty(In(tx => Actions.Open(tx, A, 10)));
+        Assert.Empty(In(tx => tx.Query("SELECT 1 FROM plays")));
+        Assert.Equal("unidentified_play", Assert.Single(In(tx => Conflicts.Open(tx, A, 10))).Kind);
+    }
 }

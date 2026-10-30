@@ -230,4 +230,18 @@ public class RuntimeTests : IDisposable
         await Until(() => _rt.Status("u1").LastPassOutcome != null);
         Assert.Equal("ok", _rt.Status("u1").LastPassOutcome);
     }
+
+    // ---- r64 regressions ------------------------------------------------------------------------------------------
+
+    // A stop that cannot be tied to a play is reported for review (journaled for the account), never journaled as a watch.
+    [Fact]
+    public void AnUnidentifiedStopIsReported()
+    {
+        Connection("u1", ConnectionState.Linked);
+        Build();
+        _rt.ReportUnidentifiedPlay("u1", new ServerItemView { ItemId = "m1", Kind = ServerItemKind.Movie });
+        Assert.Equal("unidentified_play", Assert.Single(In(tx => Conflicts.Open(tx, new Scope("u1", 77), 10))).Kind);
+        Assert.Equal(1, _rt.Status("u1").ReviewItems);
+        Assert.Empty(In(tx => Actions.Open(tx, new Scope("u1", 77), 10)));
+    }
 }

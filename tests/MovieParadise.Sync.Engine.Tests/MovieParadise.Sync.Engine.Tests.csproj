@@ -15,6 +15,7 @@
     <Compile Include="../Shared/FakeHandler.cs" Link="Shared/FakeHandler.cs" />
   </ItemGroup>
   <ItemGroup>
+    <ProjectReference Include="../../src/MovieParadise.Sync.Sqlite/MovieParadise.Sync.Sqlite.csproj" />
     <ProjectReference Include="../../src/MovieParadise.Sync.Engine/MovieParadise.Sync.Engine.csproj" />
   </ItemGroup>
 </Project>

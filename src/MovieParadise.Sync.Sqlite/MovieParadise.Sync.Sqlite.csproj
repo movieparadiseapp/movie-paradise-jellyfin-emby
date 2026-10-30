@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- The journal's ISqlDatabase over Microsoft.Data.Sqlite (Phase J2): used by the Jellyfin host, and by the test suites,
+       so the persistence contract runs against the adapter that ships. netstandard2.0; compiled against the driver, never
+       shipping it: Jellyfin 12.4 loads its own Microsoft.Data.Sqlite 10.0.14 with the e_sqlite3 provider. -->
+  <PropertyGroup>
+    <TargetFramework>netstandard2.0</TargetFramework>
+    <RootNamespace>MovieParadise.Sync.Sqlite</RootNamespace>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Data.Sqlite.Core" ExcludeAssets="runtime" PrivateAssets="all" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="../MovieParadise.Sync.Persistence/MovieParadise.Sync.Persistence.csproj" />
+  </ItemGroup>
+</Project>

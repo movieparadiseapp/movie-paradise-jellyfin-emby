@@ -10,5 +10,10 @@
     <PackageVersion Include="xunit.runner.visualstudio" Version="3.1.5" />
     <!-- Tests only: the Jellyfin host uses the server's own copy (12.4 ships 10.0.14). -->
     <PackageVersion Include="Microsoft.Data.Sqlite" Version="10.0.14" />
+    <!-- The Jellyfin host compiles against the server's SDK (runtime assets excluded: the server loads its own). -->
+    <PackageVersion Include="Jellyfin.Controller" Version="12.4.0" />
+    <PackageVersion Include="Jellyfin.Model" Version="12.4.0" />
+    <!-- Compile-only in the journal adapter (the host's copy at runtime). -->
+    <PackageVersion Include="Microsoft.Data.Sqlite.Core" Version="10.0.14" />
   </ItemGroup>
 </Project>

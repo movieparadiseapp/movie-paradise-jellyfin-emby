@@ -185,6 +185,17 @@ namespace MovieParadise.Sync.Persistence
     /// <summary>Who the runtime must look after at startup (J1b #1, r54 #4).</summary>
     public static class RuntimeOwners
     {
+        /// <summary>Server users with a stored connection (any state): the users whose events are journaled for an account.</summary>
+        public static IReadOnlyList<string> Connected(ISqlTransaction tx)
+        {
+            var list = new List<string>();
+            foreach (var r in tx.Query("SELECT server_user FROM connections ORDER BY server_user"))
+            {
+                list.Add(r.Text(0)!);
+            }
+            return list;
+        }
+
         /// <summary>Server users with a stored connection, an unfinished link attempt, or a release obligation.</summary>
         public static IReadOnlyList<string> All(ISqlTransaction tx)
         {
