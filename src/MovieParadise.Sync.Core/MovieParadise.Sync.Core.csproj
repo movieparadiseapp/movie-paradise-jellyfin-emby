@@ -1,0 +1,8 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- The decision core shared by the Jellyfin and Emby plugins: pure rules, no I/O
+       and no server assemblies (netstandard2.0, compiled into each host's DLL). -->
+  <PropertyGroup>
+    <TargetFramework>netstandard2.0</TargetFramework>
+    <RootNamespace>MovieParadise.Sync.Core</RootNamespace>
+  </PropertyGroup>
+</Project>
