@@ -61,7 +61,39 @@ namespace MovieParadise.Sync.Engine
             return (conn, UserSettings.Read(tx, userId, _profile).ServerToMp);
         }
 
-        public void OnPlayback(PlaybackEvent e)
+        /// <summary>
+        /// Journals a playback event; a user's events are handled one at a time (r84: Emby raises them on several threads, and a
+        /// start's two transactions must never interleave with its stop). True when the event may also feed the live scrobbles:
+        /// false for a play closed before its start was seen, or begun under another account.
+        /// </summary>
+        public bool OnPlayback(PlaybackEvent e)
+        {
+            lock (_playbackLocks.GetOrAdd(e.UserId, _ => new object()))
+            {
+                Journal(e);
+                return Live(e);
+            }
+        }
+
+        private readonly System.Collections.Concurrent.ConcurrentDictionary<string, object> _playbackLocks =
+            new System.Collections.Concurrent.ConcurrentDictionary<string, object>(StringComparer.Ordinal);
+
+        /// <summary>Whether the session is this account's play (or has no row yet): never a closed or another account's one.</summary>
+        private bool Live(PlaybackEvent e)
+        {
+            if (e.PlaySessionId.Length == 0)
+            {
+                return true;
+            }
+            using (var tx = _db.Begin())
+            {
+                var owner = PlayEvidence.OwnerOf(tx, e.UserId, e.PlaySessionId);
+                var conn = SqlConnectionStore.Load(tx, e.UserId);
+                return owner == null || (conn != null && conn.State != ConnectionState.Unlinked && owner == conn.Account);
+            }
+        }
+
+        private void Journal(PlaybackEvent e)
         {
             using (var tx = _db.Begin())
             {
@@ -90,7 +122,9 @@ namespace MovieParadise.Sync.Engine
                     return;
                 }
                 var owner = PlayEvidence.OwnerOf(tx, e.UserId, e.PlaySessionId) ?? Plays.OwnerOf(tx, e.UserId, e.PlaySessionId);
-                if (owner != null && owner != conn.Account)
+                // A session its own stop closed before any start (r84) still has that stop reported below; a late start is not.
+                var closedStop = owner == PlayEvidence.NoAccount && e.Kind == PlaybackEventKind.Stopped;
+                if (owner != null && owner != conn.Account && !closedStop)
                 {
                     tx.Commit();
                     return; // r38: the session began under another account's link; that account's work was fenced
@@ -122,24 +156,28 @@ namespace MovieParadise.Sync.Engine
         private static bool IsWatch(PlaybackEvent e) => e.PlayedToCompletion || (e.DurationMs > 0 && e.PositionMs * 10 >= e.DurationMs * 9);
 
         /// <summary>
-        /// A watch stop's evidence (Phase E design v11, E-a), in its own transaction before every early exit, so a later rollback
-        /// of the stop's journaling never undoes it (r78): the first watch stop of a known play (its owner recorded at its start,
-        /// below) consumes its row whatever the link state, and only while linked to that owner is it watch evidence, which
-        /// makes a waiting unwatch obsolete. Evidence is not an export: the play itself is journaled below, exactly as before.
+        /// A stop's evidence (Phase E design v11, E-a), in its own transaction before every early exit, so a later rollback of the
+        /// stop's journaling never undoes it (r78). A stop of a session no start was seen for closes it for good, owner none (r84:
+        /// a late start then makes no play, and no repeat of the stop is ever evidence); the first watch stop of a known play
+        /// consumes its row whatever the link state, and only while linked to its owner is it watch evidence, which makes a
+        /// waiting unwatch obsolete. Evidence is not an export: the play itself is journaled below, exactly as before.
         /// </summary>
         private void RecordEvidence(PlaybackEvent e)
         {
-            if (e.Kind != PlaybackEventKind.Stopped || e.PlaySessionId.Length == 0 || !IsWatch(e))
+            if (e.Kind != PlaybackEventKind.Stopped || e.PlaySessionId.Length == 0)
             {
                 return;
             }
             using (var tx = _db.Begin())
             {
-                var conn = SqlConnectionStore.Load(tx, e.UserId);
-                var linked = conn == null || conn.State == ConnectionState.Unlinked ? (long?)null : conn.Account;
-                if (PlayEvidence.Consume(tx, e.UserId, e.PlaySessionId, linked) == StopEvidence.Evidence)
+                if (!PlayEvidence.Close(tx, e.UserId, e.PlaySessionId, e.ItemId, e.At) && IsWatch(e))
                 {
-                    Actions.Supersede(tx, new Scope(e.UserId, linked!.Value), ActionKinds.Unplayed, e.ItemId, e.At);
+                    var conn = SqlConnectionStore.Load(tx, e.UserId);
+                    var linked = conn == null || conn.State == ConnectionState.Unlinked ? (long?)null : conn.Account;
+                    if (PlayEvidence.Consume(tx, e.UserId, e.PlaySessionId, linked) == StopEvidence.Evidence)
+                    {
+                        Actions.Supersede(tx, new Scope(e.UserId, linked!.Value), ActionKinds.Unplayed, e.ItemId, e.At);
+                    }
                 }
                 tx.Commit();
             }

@@ -284,7 +284,10 @@ namespace MovieParadise.Emby
                 throw new InvalidOperationException("P-6 withheld the tagging of a created playlist");
             }
             playlist.ProviderIds[OwnerKey] = ownerToken;
-            _library.UpdateItem(playlist, playlist.GetParent(), ItemUpdateType.MetadataEdit);
+            // E3: Emby 4.9 does not keep this provider id on a playlist it has just created (neither through UpdateItem nor
+            // UpdateToRepository, which calls UpdateItem); a creation interrupted before its id is recorded is therefore never
+            // found by token and goes to review, which never creates a second playlist blind.
+            playlist.UpdateToRepository(ItemUpdateType.MetadataEdit);
             return EmbyMapping.Id(playlist.InternalId);
         }
 

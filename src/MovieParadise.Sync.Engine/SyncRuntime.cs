@@ -140,8 +140,10 @@ namespace MovieParadise.Sync.Engine
         /// <summary>A playback event from the host's thread: journaled, queued live (when the user's runtime exists), and a wake.</summary>
         public void OnPlayback(PlaybackEvent e)
         {
-            Intake.OnPlayback(e);
-            Existing(e.UserId)?.Sync.Live(e);
+            if (Intake.OnPlayback(e))
+            {
+                Existing(e.UserId)?.Sync.Live(e); // never for a play closed before its start, or another account's (r84)
+            }
             Wake(e.UserId);
         }
 

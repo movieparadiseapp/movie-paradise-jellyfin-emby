@@ -268,6 +268,48 @@ The Emby plugin keeps its journal in its own SQLite file through the server's SQ
 - **Pages.** The user page (user menu: each person links themselves) and the admin page run their scripts from
   `data-controller="__plugin/..."` modules, registered as their own plugin pages.
 
+## Emby: the E3 smoke (Oct 30, plugin 3f18199 + one tagging change, on Emby 4.9.1.90)
+The plugin as built (Release, the one DLL) in the pinned container, with the Phase S spike plugin moved aside, against the
+J3 local platform (platform role :4100, app role :4300, migration 718) and a dev OAuth client from `oauth-apps create` +
+`oauth-apps media-server ... emby`; Emby reaches the platform at `http://172.17.0.1:4100/`.
+
+**Exercised and passing:**
+- Loading: the entry point starts; the journal is created on Emby's own SQLite (the server's provider, migration 7).
+- The page API: no token 401; an ordinary user on every admin route 403; each person's own status only.
+- P-6 from the typed setting with the Trakt plugin installed: the user linked to Trakt in Phase S is Blocked, the admin Clear.
+- Self link from the user route: the code shown, approved as the Premium account (`/v1/developer/oauth/device` + the
+  decision), Linked, the first pass "ok".
+- The enumeration sees every copy (both Dune versions, both Fight Club copies): queries are not grouped by title.
+- Server -> MP: a TogglePlayed sends history (done); a series favorite of a title not in the MP library goes to review
+  (not_in_library), as on Jellyfin; a client user-data edit (Emby's Import) is observed, never exported, and is no watch.
+- MP -> server and the own-save gate: an MP favorite of Fight Club is written to one copy (its callback is ours:
+  NonExportable, no action); the other copy shows it too (Emby's shared record) with no event and nothing exported.
+- To Watch: a private playlist created with the watchlisted show expanded to its episodes; the person's own playlist with
+  the same name untouched; another user does not list it.
+- Playback (Premium): start, progress, stop through Emby's session API -> the scrobble route, Processed; the start's owner
+  and the stop's watch evidence recorded; a title the catalog does not know goes to review (title_not_found).
+- A multi-episode file marked played sends nothing, one unsupported_multi_episode review item.
+- Unlink: Unlinked at once with one pending release, then released.
+
+**Found, to note:**
+- **The owner tag does not persist on a new playlist.** Emby keeps a playlist as an .m3u file; a provider id set right after
+  `CreatePlaylist` (through `ILibraryManager.UpdateItem`, then `BaseItem.UpdateToRepository`) is not in the database row,
+  while the same id set through Emby's own item editor on an existing playlist is kept. So a crash between the creation and
+  the recorded id finds nothing by token and goes to review (the person deletes the stray copy and resets), which the design
+  already allows; adoption by token is not available on Emby 4.9.
+- **Emby raises playback events after the HTTP call returns.** A stop sent within milliseconds of its start can be handled
+  before the start: it becomes an unidentified_play review item (never a watch). Fixed after the smoke (r84): such a stop
+  closes the session for good (an evidence row owned by no account, already consumed), so the late start makes no play and
+  no live scrobble, and a repeat of the stop is never evidence; a user's playback events are handled one at a time.
+- Another user can read a private playlist's entries by its id (not in their lists), the same for the person's own private
+  playlist made through Emby's API: Emby's behavior, not the plugin's. "Private" on Emby keeps a playlist out of other
+  people's lists; it is not confidentiality against a signed-in user who knows its id.
+
+**Not exercised live:** the pages in a browser (their API calls were exercised), a restart at each link phase, the shared
+record of a movie and a show with the same number (no such media in the container), the ItemAdded refresh of the playlist
+with a new episode file, versions_disagree (no alternate versions with different ids), and any-playback holding an
+application.
+
 ## Conclusions for the plan (inputs to Phase B/C)
 1. **Engine packaging:** the engine source is compiled INTO each host DLL (linked sources), which Emby requires.
    Jellyfin could load a separate DLL, but one shape for both is simpler. Shipped files: one DLL per host.

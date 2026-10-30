@@ -929,4 +929,31 @@ public class J1aTests : IDisposable
         await Plan();
         await AssertTheRemovalIsSent(Removal());
     }
+
+    // r84 (E3): Emby can deliver a start after its stop. The stop closes the session for good: the late start makes no play and
+    // feeds no live scrobble, and a repeat of the stop never cancels a later removal (also after a restart).
+    [Fact]
+    public async Task AStopBeforeItsStartClosesThePlayForGood()
+    {
+        Setup(MovieTitle(5, 550));
+        Stop(Movie(), "s1");
+        var late = _intake.OnPlayback(new PlaybackEvent
+        {
+            Kind = PlaybackEventKind.Started, UserId = "u1", ItemId = "m1", PlaySessionId = "s1", DurationMs = 2_400_000, At = _now, Item = Movie(),
+        });
+        Assert.False(late); // no live scrobble for it
+        Assert.Equal(0L, In(tx => tx.Query("SELECT COUNT(*) FROM plays WHERE session_id = 's1'")[0].Long(0)));
+        Assert.Equal(PlayEvidence.NoAccount, In(tx => PlayEvidence.OwnerOf(tx, "u1", "s1")));
+        Assert.Equal("unidentified_play", Assert.Single(In(tx => Conflicts.Open(tx, A, 10))).Kind);
+        _now = T0.AddMinutes(1);
+        Unwatch();
+        await Plan();
+        var removal = Removal();
+        _now = T0.AddMinutes(2);
+        Stop(Movie(), "s1"); // the same stop again
+        Build(); // a restart
+        Stop(Movie(), "s1");
+        Assert.Empty(In(tx => PlayEvidence.After(tx, A, 0)));
+        await AssertTheRemovalIsSent(removal);
+    }
 }

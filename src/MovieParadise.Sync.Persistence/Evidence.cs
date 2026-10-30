@@ -20,14 +20,24 @@ namespace MovieParadise.Sync.Persistence
     /// Once-per-stop playback evidence (Phase E design v11, r75-r78). A start observed while linked records the play's owner
     /// account (in every linked state, reporting or not); the first watch stop of a known play consumes its row whatever the
     /// link state, and is evidence (a journal tick the unwatch classifier weighs) only when the user is linked to that owner.
-    /// Stops never create rows, so a stop first seen while unlinked can never later acquire an account; rows survive account
-    /// changes, so a play begun under one account stays that account's.
+    /// A stop seen before any start (Emby can deliver a start after its stop, E3) CLOSES the session instead: a row owned by
+    /// no account (<see cref="NoAccount"/>) and already consumed, so neither a late start (no play, no live scrobble: the owner
+    /// fence) nor a repeat of the stop can ever make it evidence (r84). Rows survive account changes, so a play begun under one
+    /// account stays that account's.
     /// </summary>
     public static class PlayEvidence
     {
+        /// <summary>The owner of a session closed by a stop before any start: no account ever has it.</summary>
+        public const long NoAccount = 0;
+
         public static void Begin(ISqlTransaction tx, string serverUser, string sessionId, long account, string itemId, DateTimeOffset now) =>
             tx.Execute(@"INSERT INTO play_evidence (server_user, session_id, account, item_id, started_at) VALUES ($1, $2, $3, $4, $5)
                 ON CONFLICT (server_user, session_id) DO NOTHING", serverUser, sessionId, account, itemId, Time.ToMs(now));
+
+        /// <summary>A stop of a session no start was observed for: closed for good (owner none, consumed); false if it had a row.</summary>
+        public static bool Close(ISqlTransaction tx, string serverUser, string sessionId, string itemId, DateTimeOffset now) =>
+            tx.Execute(@"INSERT INTO play_evidence (server_user, session_id, account, item_id, started_at, evidence_tick) VALUES ($1, $2, $3, $4, $5, 0)
+                ON CONFLICT (server_user, session_id) DO NOTHING", serverUser, sessionId, NoAccount, itemId, Time.ToMs(now)) == 1;
 
         /// <summary>
         /// The watch stop of <paramref name="sessionId"/>: consumes the play's row once. <paramref name="linkedAccount"/> is
