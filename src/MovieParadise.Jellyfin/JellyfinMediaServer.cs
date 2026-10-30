@@ -143,12 +143,12 @@ namespace MovieParadise.Jellyfin
         // The To Watch playlist is Emby's scope (the Jellyfin profile keeps it off).
         public Task<IReadOnlyList<string>?> PlaylistItemsAsync(string userId, string playlistId, CancellationToken ct) => throw new NotSupportedException();
 
-        public Task<string> CreatePlaylistAsync(string userId, string name, string ownerToken, IReadOnlyList<string> itemIds, CancellationToken ct) =>
+        public Task<string> CreatePlaylistAsync(string userId, string name, string ownerToken, IReadOnlyList<string> itemIds, Func<bool> mayWrite, CancellationToken ct) =>
             throw new NotSupportedException();
 
         public Task<string?> FindPlaylistByTokenAsync(string userId, string ownerToken, CancellationToken ct) => throw new NotSupportedException();
 
-        public Task SetPlaylistItemsAsync(string userId, string playlistId, IReadOnlyList<string> itemIds, CancellationToken ct) => throw new NotSupportedException();
+        public Task SetPlaylistItemsAsync(string userId, string playlistId, IReadOnlyList<string> itemIds, Func<bool> mayWrite, CancellationToken ct) => throw new NotSupportedException();
 
         /// <summary>
         /// The user's data on an added item, only when the user may see it: the same access-aware lookup as every read and save

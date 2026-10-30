@@ -37,6 +37,9 @@ namespace MovieParadise.Sync.Engine
 
         /// <summary>Played items classified Baseline (what "Bring my earlier watches from this server" would send, once each).</summary>
         public int BaselineCount { get; set; }
+
+        /// <summary>The To Watch playlist's state (reserved, attempted, ready, review), or null before one exists.</summary>
+        public string? ToWatch { get; set; }
     }
 
     /// <summary>
@@ -189,6 +192,7 @@ namespace MovieParadise.Sync.Engine
                     BaselineCount = (int)tx.Query("SELECT COUNT(*) FROM item_classification WHERE server_user = $1 AND class = $2",
                         serverUser, PlayedProvenance.Baseline.ToString())[0].Long(0)!.Value,
                     Username = conn?.Username,
+                    ToWatch = Playlists.Get(tx, serverUser)?.State,
                 };
                 s.State = conn == null ? LinkState.NotLinked
                     : conn.State == ConnectionState.Unlinked ? LinkState.Unlinked
@@ -215,6 +219,28 @@ namespace MovieParadise.Sync.Engine
                 status.LastPassOutcome = loop.LastPassOutcome;
             }
             return status;
+        }
+
+        /// <summary>
+        /// The person's reset of a To Watch playlist in review (design v11, E2 item 6), after they deleted any stray copy: the
+        /// next pass creates a new one. False when the playlist is not in review.
+        /// </summary>
+        public bool ResetToWatch(string serverUser)
+        {
+            var reset = In(tx =>
+            {
+                if (Playlists.Get(tx, serverUser)?.State != Playlists.Review)
+                {
+                    return false;
+                }
+                Playlists.Reset(tx, serverUser);
+                return true;
+            });
+            if (reset)
+            {
+                Wake(serverUser);
+            }
+            return reset;
         }
 
         /// <summary>

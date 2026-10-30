@@ -204,38 +204,79 @@ namespace MovieParadise.Sync.Persistence
         public string OwnerToken { get; set; } = "";
         public string? PlaylistId { get; set; }
 
-        /// <summary>creating (the token is recorded, the id may not be), ready, or review.</summary>
+        /// <summary>reserved, attempted (the host may have created it), ready, or review.</summary>
         public string State { get; set; } = "";
 
         /// <summary>The item ids last set (newline separated), to skip a write when nothing changed.</summary>
         public string? Contents { get; set; }
+
+        /// <summary>Bumped by every staleness mark.</summary>
+        public long StaleGen { get; set; }
+
+        /// <summary>The staleness generation the last successful set covered (stale while below <see cref="StaleGen"/>).</summary>
+        public long FreshGen { get; set; }
+
+        public bool Stale => StaleGen > FreshGen;
     }
 
+    /// <summary>
+    /// The plugin-owned To Watch playlist per server user (C4b v7 section 7; Phase E design v11, E2 item 6). Its owner token is
+    /// recorded first (reserved); the creation is journaled as attempted right before the host is asked to create it, because
+    /// Emby persists a playlist before it can carry the token: an attempted creation that finds no playlist by its token cannot
+    /// tell "never created" from "created untagged", so it goes to review and is never created a second time blind. Staleness
+    /// is a generation: a mark bumps stale_gen; a refresh records the generation it read before calling the host and moves
+    /// fresh_gen only to that, so a mark during the refresh keeps it owed.
+    /// </summary>
     public static class Playlists
     {
-        public const string Creating = "creating";
+        public const string Reserved = "reserved";
+        public const string Attempted = "attempted";
         public const string Ready = "ready";
         public const string Review = "review";
 
         public static PlaylistRecord? Get(ISqlTransaction tx, string serverUser)
         {
-            var rows = tx.Query("SELECT owner_token, playlist_id, state, contents FROM playlists WHERE server_user = $1", serverUser);
-            return rows.Count == 0 ? null : new PlaylistRecord { OwnerToken = rows[0].Text(0)!, PlaylistId = rows[0].Text(1), State = rows[0].Text(2)!, Contents = rows[0].Text(3) };
+            var rows = tx.Query("SELECT owner_token, playlist_id, state, contents, stale_gen, fresh_gen FROM playlists WHERE server_user = $1", serverUser);
+            return rows.Count == 0 ? null : new PlaylistRecord
+            {
+                OwnerToken = rows[0].Text(0)!, PlaylistId = rows[0].Text(1), State = rows[0].Text(2)!, Contents = rows[0].Text(3),
+                StaleGen = rows[0].Long(4)!.Value, FreshGen = rows[0].Long(5)!.Value,
+            };
         }
 
-        /// <summary>Records the token BEFORE the host creates the playlist: a crash after creation finds it by the token.</summary>
-        public static void BeginCreate(ISqlTransaction tx, string serverUser, string ownerToken, DateTimeOffset now) =>
+        /// <summary>Records the token BEFORE anything is created (reserved: the host has not been asked yet).</summary>
+        public static void Reserve(ISqlTransaction tx, string serverUser, string ownerToken, DateTimeOffset now) =>
             tx.Execute(@"INSERT INTO playlists (server_user, owner_token, playlist_id, state, contents, updated_at) VALUES ($1, $2, NULL, $3, NULL, $4)
-                ON CONFLICT (server_user) DO NOTHING", serverUser, ownerToken, Creating, Time.ToMs(now));
+                ON CONFLICT (server_user) DO NOTHING", serverUser, ownerToken, Reserved, Time.ToMs(now));
 
-        public static void SetReady(ISqlTransaction tx, string serverUser, string playlistId, string? contents, DateTimeOffset now) =>
-            tx.Execute("UPDATE playlists SET playlist_id = $2, state = $3, contents = $4, updated_at = $5 WHERE server_user = $1",
-                serverUser, playlistId, Ready, contents, Time.ToMs(now));
+        /// <summary>reserved -> attempted, committed right before the host's creation call; false when no longer reserved.</summary>
+        public static bool MarkAttempted(ISqlTransaction tx, string serverUser, DateTimeOffset now) =>
+            tx.Execute("UPDATE playlists SET state = $2, updated_at = $3 WHERE server_user = $1 AND state = $4", serverUser, Attempted, Time.ToMs(now), Reserved) == 1;
 
-        public static void SetContents(ISqlTransaction tx, string serverUser, string? contents, DateTimeOffset now) =>
-            tx.Execute("UPDATE playlists SET contents = $2, updated_at = $3 WHERE server_user = $1", serverUser, contents, Time.ToMs(now));
+        /// <summary>attempted -> reserved, only when the host refused BEFORE creating anything (P-6 withheld the call).</summary>
+        public static void Unattempt(ISqlTransaction tx, string serverUser, DateTimeOffset now) =>
+            tx.Execute("UPDATE playlists SET state = $2, updated_at = $3 WHERE server_user = $1 AND state = $4", serverUser, Reserved, Time.ToMs(now), Attempted);
+
+        /// <summary>The playlist exists and carries the token: ready, with the contents and the staleness generation applied.</summary>
+        public static void SetReady(ISqlTransaction tx, string serverUser, string playlistId, string? contents, long freshGen, DateTimeOffset now) =>
+            tx.Execute(@"UPDATE playlists SET playlist_id = $2, state = $3, contents = $4, fresh_gen = MAX(fresh_gen, $5), updated_at = $6 WHERE server_user = $1",
+                serverUser, playlistId, Ready, contents, freshGen, Time.ToMs(now));
+
+        public static void SetContents(ISqlTransaction tx, string serverUser, string? contents, long freshGen, DateTimeOffset now) =>
+            tx.Execute("UPDATE playlists SET contents = $2, fresh_gen = MAX(fresh_gen, $3), updated_at = $4 WHERE server_user = $1",
+                serverUser, contents, freshGen, Time.ToMs(now));
+
+        /// <summary>
+        /// The server-side membership may have changed without an MP change (a new episode of a series on it, the daily sweep,
+        /// a restart): the next pass sets the playlist again.
+        /// </summary>
+        public static void MarkStale(ISqlTransaction tx, string serverUser) =>
+            tx.Execute("UPDATE playlists SET stale_gen = stale_gen + 1 WHERE server_user = $1", serverUser);
 
         public static void ToReview(ISqlTransaction tx, string serverUser, DateTimeOffset now) =>
             tx.Execute("UPDATE playlists SET state = $2, updated_at = $3 WHERE server_user = $1", serverUser, Review, Time.ToMs(now));
+
+        /// <summary>The person's reset from review (after deleting any stray playlist): the next pass creates a new one.</summary>
+        public static void Reset(ISqlTransaction tx, string serverUser) => tx.Execute("DELETE FROM playlists WHERE server_user = $1", serverUser);
     }
 }

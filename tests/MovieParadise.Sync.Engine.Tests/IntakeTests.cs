@@ -47,9 +47,9 @@ internal sealed class GateHost : IMediaServerHost
     public bool IsPlaybackActive(string userId, IReadOnlyCollection<string> itemIds) => false;
     public Task<bool> ApplyUserDataAsync(string userId, string itemId, UserDataChange change, CancellationToken ct) => throw new NotSupportedException();
     public Task<IReadOnlyList<string>?> PlaylistItemsAsync(string userId, string playlistId, CancellationToken ct) => throw new NotSupportedException();
-    public Task<string> CreatePlaylistAsync(string userId, string name, string ownerToken, IReadOnlyList<string> itemIds, CancellationToken ct) => throw new NotSupportedException();
+    public Task<string> CreatePlaylistAsync(string userId, string name, string ownerToken, IReadOnlyList<string> itemIds, Func<bool> mayWrite, CancellationToken ct) => throw new NotSupportedException();
     public Task<string?> FindPlaylistByTokenAsync(string userId, string ownerToken, CancellationToken ct) => throw new NotSupportedException();
-    public Task SetPlaylistItemsAsync(string userId, string playlistId, IReadOnlyList<string> itemIds, CancellationToken ct) => throw new NotSupportedException();
+    public Task SetPlaylistItemsAsync(string userId, string playlistId, IReadOnlyList<string> itemIds, Func<bool> mayWrite, CancellationToken ct) => throw new NotSupportedException();
 }
 
 /// <summary>C4 step 3: plays and user-data saves journaled field by field (A-S5, A-S6).</summary>

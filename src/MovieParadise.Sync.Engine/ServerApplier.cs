@@ -72,6 +72,9 @@ namespace MovieParadise.Sync.Engine
 
         private string User => _scope.ServerUser;
 
+        /// <summary>False until this process's first pass (which marks the playlist stale).</summary>
+        private bool _started;
+
         /// <summary>Applies the dirty titles and the To Watch playlist; returns when a deferred application should be tried again.</summary>
         public async Task<DateTimeOffset?> ApplyAsync(GateHold hold, LinkBinding link, CancellationToken ct)
         {
@@ -86,6 +89,12 @@ namespace MovieParadise.Sync.Engine
                 return null; // nothing before the link baseline and a complete replica
             }
             await RecoverAsync(hold, ct).ConfigureAwait(false);
+            if (!_started)
+            {
+                // A restart: the playlist's server-side membership may have changed while the plugin was not running.
+                In(tx => Playlists.MarkStale(tx, User));
+                _started = true;
+            }
             if (In(tx => ApplySweep.Last(tx, _scope) is DateTimeOffset last ? _now() - last >= TimeSpan.FromDays(1) : true))
             {
                 await SweepAsync(ct).ConfigureAwait(false);
@@ -151,6 +160,7 @@ namespace MovieParadise.Sync.Engine
                     ApplyDirty.Mark(tx, _scope, media, _now());
                 }
                 ApplySweep.Mark(tx, _scope, _now());
+                Playlists.MarkStale(tx, User); // the daily sweep sets the playlist again (episodes added without an event)
             });
         }
 
@@ -826,8 +836,11 @@ namespace MovieParadise.Sync.Engine
         // ---- To Watch ------------------------------------------------------------------------------------------
 
         /// <summary>
-        /// The plugin-owned playlist (C4b v7, section 7): created once with an owner token recorded BEFORE the creation, adopted
-        /// by that token after a crash, never found by name; its contents are the mapped server items of the MP watchlist.
+        /// The plugin-owned playlist (C4b v7 section 7; Phase E design v11, E2 item 6), never found by name: its owner token is
+        /// recorded first (reserved), the creation journaled as attempted right before the host creates it, an attempted one
+        /// adopted by its token or else sent to review (never a second blind creation), and its contents (the mapped server items
+        /// of the MP watchlist; the host expands series) set again when they change or the membership may have changed on the
+        /// server (a staleness generation: a new episode, the daily sweep, a restart). P-6 is asked right before every write.
         /// </summary>
         private async Task ToWatchAsync(ApplySwitches switches, CancellationToken ct)
         {
@@ -844,6 +857,7 @@ namespace MovieParadise.Sync.Engine
                 return list.Distinct(StringComparer.Ordinal).OrderBy(x => x, StringComparer.Ordinal).ToList();
             });
             var contents = string.Join("\n", items);
+            bool MayWrite() => TraktRules.SyncAllowed(_host.TraktState(User));
             var rec = In(tx => Playlists.Get(tx, User));
             if (rec?.State == Playlists.Review)
             {
@@ -851,36 +865,73 @@ namespace MovieParadise.Sync.Engine
             }
             if (rec == null)
             {
-                var token = "mp-towatch-" + Guid.NewGuid().ToString("N");
-                In(tx => Playlists.BeginCreate(tx, User, token, _now()));
+                In(tx => Playlists.Reserve(tx, User, "mp-towatch-" + Guid.NewGuid().ToString("N"), _now()));
                 rec = In(tx => Playlists.Get(tx, User))!;
             }
-            if (rec.State == Playlists.Creating)
+            if (rec.State == Playlists.Reserved)
             {
-                string? id;
+                if (!MayWrite())
+                {
+                    return;
+                }
+                // Journaled BEFORE the call: from here a failure or a crash cannot tell "never created" from "created untagged".
+                In(tx => Playlists.MarkAttempted(tx, User, _now()));
+                string id;
                 try
                 {
-                    id = await _host.FindPlaylistByTokenAsync(User, rec.OwnerToken, ct).ConfigureAwait(false);
+                    id = await _host.CreatePlaylistAsync(User, switches.PlaylistName, rec.OwnerToken, items, MayWrite, ct).ConfigureAwait(false);
+                }
+                catch (SendWithheldException)
+                {
+                    In(tx => Playlists.Unattempt(tx, User, _now())); // refused before anything was created
+                    return;
+                }
+                In(tx => Playlists.SetReady(tx, User, id, contents, rec.StaleGen, _now()));
+                return;
+            }
+            if (rec.State == Playlists.Attempted)
+            {
+                string? found;
+                try
+                {
+                    found = await _host.FindPlaylistByTokenAsync(User, rec.OwnerToken, ct).ConfigureAwait(false);
                 }
                 catch (NotSupportedException)
+                {
+                    found = null;
+                }
+                if (found == null)
                 {
                     In(tx => Playlists.ToReview(tx, User, _now())); // never create a second one blind
                     return;
                 }
-                if (id == null)
+                if (await SetPlaylistAsync(found, items, ct).ConfigureAwait(false))
                 {
-                    id = await _host.CreatePlaylistAsync(User, switches.PlaylistName, rec.OwnerToken, items, ct).ConfigureAwait(false);
-                    In(tx => Playlists.SetReady(tx, User, id, contents, _now()));
-                    return;
+                    In(tx => Playlists.SetReady(tx, User, found, contents, rec.StaleGen, _now()));
                 }
-                await _host.SetPlaylistItemsAsync(User, id, items, ct).ConfigureAwait(false);
-                In(tx => Playlists.SetReady(tx, User, id, contents, _now()));
                 return;
             }
-            if (rec.Contents != contents)
+            if (rec.Contents != contents || rec.Stale)
             {
-                await _host.SetPlaylistItemsAsync(User, rec.PlaylistId!, items, ct).ConfigureAwait(false);
-                In(tx => Playlists.SetContents(tx, User, contents, _now()));
+                if (await SetPlaylistAsync(rec.PlaylistId!, items, ct).ConfigureAwait(false))
+                {
+                    // Only the generation read before the call is covered: a mark made meanwhile keeps it stale.
+                    In(tx => Playlists.SetContents(tx, User, contents, rec.StaleGen, _now()));
+                }
+            }
+        }
+
+        /// <summary>Sets the playlist's contents; false when P-6 withheld the write (nothing was written).</summary>
+        private async Task<bool> SetPlaylistAsync(string playlistId, IReadOnlyList<string> items, CancellationToken ct)
+        {
+            try
+            {
+                await _host.SetPlaylistItemsAsync(User, playlistId, items, () => TraktRules.SyncAllowed(_host.TraktState(User)), ct).ConfigureAwait(false);
+                return true;
+            }
+            catch (SendWithheldException)
+            {
+                return false;
             }
         }
 

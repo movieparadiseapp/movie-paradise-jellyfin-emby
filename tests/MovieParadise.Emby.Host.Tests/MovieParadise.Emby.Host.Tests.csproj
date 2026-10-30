@@ -1,0 +1,20 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- The Emby host's own tests (Phase E2): the one-DLL packaging, the mapping, the P-6 setting rules, the play tracking.
+       It references the plugin DLL alone (the engine is compiled into it) and Emby's SDK with its runtime assets, so the
+       SDK's real item types run here. -->
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <IsPackable>false</IsPackable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <NoWarn>$(NoWarn);NU1701</NoWarn>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Microsoft.NET.Test.Sdk" />
+    <PackageReference Include="xunit" />
+    <PackageReference Include="xunit.runner.visualstudio" PrivateAssets="all" />
+    <PackageReference Include="MediaBrowser.Server.Core" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="../../src/MovieParadise.Emby/MovieParadise.Emby.csproj" />
+  </ItemGroup>
+</Project>

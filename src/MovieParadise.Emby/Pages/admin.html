@@ -1,0 +1,21 @@
+<div data-role="page" class="page type-interior pluginConfigurationPage" data-controller="__plugin/MovieParadiseAdminJs">
+  <div data-role="content">
+    <div class="content-primary">
+      <h2>Movie Paradise</h2>
+      <p>Each person links their own Movie Paradise account from Movie Paradise in their user menu. You can also start a link for someone here; they approve it on movieparadise.app with the code shown.</p>
+      <p id="mpNoClient" style="display:none"><b>This build has no Movie Paradise app id.</b> Linking stays off until one is set below (development only) and the server is restarted.</p>
+      <h3>People on this server</h3>
+      <div id="mpUsers">Loading...</div>
+      <p><button is="emby-button" type="button" class="raised" id="mpSyncNow"><span>Sync everyone now</span></button></p>
+      <h3>Server settings</h3>
+      <form id="mpServerForm">
+        <p class="fieldDescription">These apply after the server is restarted.</p>
+        <div class="inputContainer"><input is="emby-input" type="text" id="mpLabel" label="Name shown in Movie Paradise (empty: the server's name)"></div>
+        <div class="inputContainer"><input is="emby-input" type="text" id="mpApiBase" label="Developer API address"></div>
+        <div class="inputContainer"><input is="emby-input" type="text" id="mpResource" label="API resource"></div>
+        <div class="inputContainer"><input is="emby-input" type="text" id="mpClient" label="App id override (development only)"></div>
+        <button is="emby-button" type="submit" class="raised button-submit"><span>Save</span></button>
+      </form>
+    </div>
+  </div>
+</div>

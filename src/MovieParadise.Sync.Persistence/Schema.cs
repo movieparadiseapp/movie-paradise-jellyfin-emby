@@ -418,6 +418,14 @@ INSERT OR IGNORE INTO play_evidence (server_user, session_id, account, item_id, 
     SELECT server_user, session_id, account, item_id, created_at, CASE WHEN action_id IS NULL THEN NULL ELSE 0 END
     FROM plays ORDER BY created_at, rowid
 ",
+            // 7: Phase E (design v11, E2 item 6): the To Watch playlist's creation is journaled as attempted right before the
+            // host creates it (Emby persists a playlist before it can carry its owner token), and its server-side membership
+            // has a staleness generation. A row of an earlier build in "creating" may have reached the host: attempted.
+            @"
+ALTER TABLE playlists ADD COLUMN stale_gen INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE playlists ADD COLUMN fresh_gen INTEGER NOT NULL DEFAULT 0;
+UPDATE playlists SET state = 'attempted' WHERE state = 'creating'
+",
         };
 
         public static int LatestVersion => Migrations.Length;

@@ -411,6 +411,10 @@ namespace MovieParadise.Sync.Engine
             {
                 return false;
             }
+            if (item.Kind == ServerItemKind.Episode)
+            {
+                Playlists.MarkStale(tx, scope.ServerUser); // a series on the To Watch playlist may have a new episode to carry
+            }
             var type = item.Kind == ServerItemKind.Movie ? "movie" : "show";
             var ids = item.Kind == ServerItemKind.Episode ? item.SeriesIds : item.Ids;
             foreach (var (provider, value) in new[] { ("tmdb", ids.Tmdb?.ToString(CultureInfo.InvariantCulture)), ("imdb", ids.Imdb), ("tvdb", ids.Tvdb?.ToString(CultureInfo.InvariantCulture)) })

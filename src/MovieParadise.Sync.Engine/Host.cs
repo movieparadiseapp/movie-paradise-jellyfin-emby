@@ -204,9 +204,12 @@ namespace MovieParadise.Sync.Engine
 
         /// <summary>
         /// Creates the plugin's playlist for the user with <paramref name="ownerToken"/> stored in a plugin-owned
-        /// attribute of the playlist, and returns its id.
+        /// attribute of the playlist, and returns its id. The host asks <paramref name="mayWrite"/> right before each server
+        /// mutation (the creation, then the tagging), after any lookup or expansion (P-6): false before anything was created
+        /// throws <see cref="SendWithheldException"/>; false after the creation writes nothing more and throws any other
+        /// exception (the creation stays attempted, and goes to review unless found by its token).
         /// </summary>
-        Task<string> CreatePlaylistAsync(string userId, string name, string ownerToken, IReadOnlyList<string> itemIds, CancellationToken ct);
+        Task<string> CreatePlaylistAsync(string userId, string name, string ownerToken, IReadOnlyList<string> itemIds, Func<bool> mayWrite, CancellationToken ct);
 
         /// <summary>
         /// The user's playlist carrying <paramref name="ownerToken"/> (a creation whose id was never recorded), or null.
@@ -214,6 +217,12 @@ namespace MovieParadise.Sync.Engine
         /// </summary>
         Task<string?> FindPlaylistByTokenAsync(string userId, string ownerToken, CancellationToken ct);
 
-        Task SetPlaylistItemsAsync(string userId, string playlistId, IReadOnlyList<string> itemIds, CancellationToken ct);
+        /// <summary>
+        /// Sets the playlist to the server items for <paramref name="itemIds"/> (a series expands into its accessible,
+        /// non-virtual episodes), by a diff against its current entries (nothing changed: no write). The host asks
+        /// <paramref name="mayWrite"/> right before writing, after the expansion (P-6): false writes nothing and throws
+        /// <see cref="SendWithheldException"/>.
+        /// </summary>
+        Task SetPlaylistItemsAsync(string userId, string playlistId, IReadOnlyList<string> itemIds, Func<bool> mayWrite, CancellationToken ct);
     }
 }

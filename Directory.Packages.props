@@ -13,6 +13,8 @@
     <!-- The Jellyfin host compiles against the server's SDK (runtime assets excluded: the server loads its own). -->
     <PackageVersion Include="Jellyfin.Controller" Version="12.4.0" />
     <PackageVersion Include="Jellyfin.Model" Version="12.4.0" />
+    <!-- The Emby host compiles against the server's SDK (runtime assets excluded: the server loads its own). -->
+    <PackageVersion Include="MediaBrowser.Server.Core" Version="4.9.1.90" />
     <!-- Compile-only for Emby (its server ships these; STJ 8 pulls an older System.Memory than MediaBrowser needs). -->
     <PackageVersion Include="System.Memory" Version="4.6.0" />
     <!-- Compile-only in the journal adapter (the host's copy at runtime). -->

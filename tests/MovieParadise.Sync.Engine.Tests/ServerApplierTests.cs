@@ -116,18 +116,49 @@ internal sealed class FakeServer : IMediaServerHost
     public Task<IReadOnlyList<string>?> PlaylistItemsAsync(string userId, string playlistId, CancellationToken ct) =>
         Task.FromResult<IReadOnlyList<string>?>(Lists.TryGetValue(playlistId, out var l) ? l.Items : null);
 
-    public Task<string> CreatePlaylistAsync(string userId, string name, string ownerToken, IReadOnlyList<string> itemIds, CancellationToken ct)
+    /// <summary>A creation that fails after the server created the playlist: "untagged" (before the token), or "tagged".</summary>
+    public string? CreateFailure;
+
+    /// <summary>Runs inside a set, before the write (a new episode discovered during a refresh).</summary>
+    public Action? DuringSet;
+
+    public int Sets;
+
+    /// <summary>Runs as the creation starts, before the host asks P-6 (a Trakt connection appearing meanwhile).</summary>
+    public Action? BeforeCreate;
+
+    public Task<string> CreatePlaylistAsync(string userId, string name, string ownerToken, IReadOnlyList<string> itemIds, Func<bool> mayWrite, CancellationToken ct)
     {
+        BeforeCreate?.Invoke();
+        if (!mayWrite())
+        {
+            throw new SendWithheldException(); // P-6 before the creation: nothing created
+        }
         var id = "pl-" + (Lists.Count + 1);
+        Lists[id] = (name, null, itemIds.ToList()); // Emby persists the playlist before it can carry the token
+        if (CreateFailure == "untagged")
+        {
+            throw new IOException("failed after the creation, before the tagging");
+        }
         Lists[id] = (name, ownerToken, itemIds.ToList());
+        if (CreateFailure == "tagged")
+        {
+            throw new IOException("failed after the tagging, before the id was returned");
+        }
         return Task.FromResult(id);
     }
 
     public Task<string?> FindPlaylistByTokenAsync(string userId, string ownerToken, CancellationToken ct) =>
         Task.FromResult(Lists.Where(l => l.Value.Token == ownerToken).Select(l => l.Key).FirstOrDefault());
 
-    public Task SetPlaylistItemsAsync(string userId, string playlistId, IReadOnlyList<string> itemIds, CancellationToken ct)
+    public Task SetPlaylistItemsAsync(string userId, string playlistId, IReadOnlyList<string> itemIds, Func<bool> mayWrite, CancellationToken ct)
     {
+        DuringSet?.Invoke();
+        if (!mayWrite())
+        {
+            throw new SendWithheldException(); // P-6 after the expansion, before the write
+        }
+        Sets++;
         var l = Lists[playlistId];
         Lists[playlistId] = (l.Name, l.Token, itemIds.ToList());
         return Task.CompletedTask;
@@ -378,11 +409,12 @@ public class ServerApplierTests : IDisposable
         _server.Items["m1"] = Movie("m1", 550, new ServerUserData());
         _server.Lists["user-list"] = ("Movie Paradise To Watch", null, new List<string> { "x" }); // the person's own, same name
         await Setup(Title(5, 550, Lib(extra: ",\"on_watchlist\":true")));
-        // A crash after the host created ours, before its id was recorded.
+        // A crash after the host created and tagged ours, before its id was recorded.
         var token = "mp-towatch-crash";
         In(tx =>
         {
-            Playlists.BeginCreate(tx, "u1", token, _now);
+            Playlists.Reserve(tx, "u1", token, _now);
+            Playlists.MarkAttempted(tx, "u1", _now);
             return 0;
         });
         _server.Lists["pl-crashed"] = ("Movie Paradise To Watch", token, new List<string>());
@@ -1246,5 +1278,125 @@ public class ServerApplierTests : IDisposable
         _now = next!.Value;
         await Apply();
         Assert.Equal(51, _server.Saves.Count);
+    }
+
+    // ---- Phase E design v11, E2 item 6: the To Watch playlist ---------------------------------------------------------
+
+    private const string OnWatchlist = "{\"library\":{\"status\":null,\"favorite\":false,\"rating\":null},\"on_watchlist\":true}";
+
+    private PlaylistRecord? Playlist() => In(tx => Playlists.Get(tx, "u1"));
+
+    // A creation that failed after the server created the playlist: another pass WITHOUT a restart adopts it by its token when
+    // it was tagged, and otherwise sends it to review; it is never created a second time.
+    [Theory]
+    [InlineData("untagged", false)]
+    [InlineData("untagged", true)]
+    [InlineData("tagged", false)]
+    public async Task AFailedCreationIsNeverRepeatedBlind(string failure, bool restart)
+    {
+        _switches.ToWatch = true;
+        _server.Items["m1"] = Movie("m1", 550, new ServerUserData());
+        await Setup(Title(5, 550, OnWatchlist));
+        _server.CreateFailure = failure;
+        await Assert.ThrowsAsync<IOException>(() => Apply());
+        Assert.Equal(Playlists.Attempted, Playlist()!.State);
+        _server.CreateFailure = null;
+        if (restart)
+        {
+            Build();
+        }
+        await Apply();
+        await Apply();
+        Assert.Single(_server.Lists);
+        Assert.Equal(failure == "tagged" ? Playlists.Ready : Playlists.Review, Playlist()!.State);
+    }
+
+    // Reserved (the host was never asked): created normally after a restart.
+    [Fact]
+    public async Task AReservedPlaylistIsCreatedNormally()
+    {
+        _switches.ToWatch = true;
+        _server.Items["m1"] = Movie("m1", 550, new ServerUserData());
+        await Setup(Title(5, 550, OnWatchlist));
+        In(tx =>
+        {
+            Playlists.Reserve(tx, "u1", "mp-towatch-reserved", _now);
+            return 0;
+        });
+        Build();
+        await Apply();
+        var only = Assert.Single(_server.Lists);
+        Assert.Equal("mp-towatch-reserved", only.Value.Token);
+        Assert.Equal(new[] { "m1" }, only.Value.Items);
+        Assert.Equal(Playlists.Ready, Playlist()!.State);
+    }
+
+    // P-6 right before every write: a Trakt connection withholds the creation (still reserved, not attempted) and a set.
+    [Fact]
+    public async Task TraktWithholdsEveryPlaylistWrite()
+    {
+        _switches.ToWatch = true;
+        _server.Items["m1"] = Movie("m1", 550, new ServerUserData());
+        await Setup(Title(5, 550, OnWatchlist));
+        // Clear when the pass starts, Blocked by the time the host is about to create.
+        _server.BeforeCreate = () => _server.Gate = TraktGate.Blocked;
+        await Apply();
+        Assert.Empty(_server.Lists);
+        Assert.Equal(Playlists.Reserved, Playlist()!.State); // nothing was created: not attempted
+        _server.BeforeCreate = null;
+        _server.Gate = TraktGate.Clear;
+        await Apply();
+        Assert.Single(_server.Lists);
+        In(tx =>
+        {
+            Playlists.MarkStale(tx, "u1");
+            return 0;
+        });
+        _server.DuringSet = () => _server.Gate = TraktGate.Blocked;
+        var before = _server.Sets;
+        await Apply();
+        Assert.Equal(before, _server.Sets);
+        Assert.True(Playlist()!.Stale); // still owed
+    }
+
+    // A new episode of a watchlisted show with no MP change: the playlist is set again; a mark during the set keeps it owed.
+    [Fact]
+    public async Task ANewEpisodeRefreshesThePlaylistAndAMarkDuringTheRefreshKeepsItOwed()
+    {
+        _switches.ToWatch = true;
+        _server.Items["m1"] = Movie("m1", 550, new ServerUserData());
+        await Setup(Title(5, 550, OnWatchlist));
+        await Apply();
+        await Apply();
+        var sets = _server.Sets;
+        Assert.False(Playlist()!.Stale);
+        _intake.OnItemAdded("u1", new ServerItemView
+        {
+            ItemId = "e9", Kind = ServerItemKind.Episode, Ids = new ProviderIds(tvdb: 9009), SeriesItemId = "s1", SeriesIds = new ProviderIds(tvdb: 121361),
+            Season = 1, Number = 9, UserData = new ServerUserData(),
+        }, _now);
+        Assert.True(Playlist()!.Stale);
+        var marked = false;
+        _server.DuringSet = () =>
+        {
+            if (!marked)
+            {
+                marked = true;
+                In(tx =>
+                {
+                    Playlists.MarkStale(tx, "u1"); // another episode lands during the refresh
+                    return 0;
+                });
+            }
+        };
+        await Apply();
+        Assert.Equal(sets + 1, _server.Sets);
+        Assert.True(Playlist()!.Stale);
+        await Apply();
+        Assert.Equal(sets + 2, _server.Sets);
+        Assert.False(Playlist()!.Stale);
+        Build(); // a restart marks it stale once
+        await Apply();
+        Assert.Equal(sets + 3, _server.Sets);
     }
 }

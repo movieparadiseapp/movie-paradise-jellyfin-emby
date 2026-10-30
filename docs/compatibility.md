@@ -242,6 +242,32 @@ The Emby plugin keeps its journal in its own SQLite file through the server's SQ
   89 tests, all passing (one asserts the native library really is the image's 3.49.2), besides the same suites on
   Microsoft.Data.Sqlite.
 
+## Emby: the host (E2, Oct 30; design v11, live checks in E3)
+- **One DLL.** `src/MovieParadise.Emby` compiles the engine's sources (Core, Api, Persistence, Engine) and the Emby journal
+  into `MovieParadise.Emby.dll`; a test asserts it references only the server's and the framework's assemblies.
+- **Shared user-data records are Emby's semantics (design v6 to v11).** Emby keeps one record per STORED user-data key, and
+  keys are untyped strings: a Movie keys on its raw TMDB id, a Series on its raw TVDB id, an Episode on its series' key plus
+  "000" season and "000" episode, a Season on the series key plus "000", an album-less Audio track on its bare name
+  (decompiled 4.9.1.90 key builders, the strings in every GetUserDataKeyInternal, SDK-executed keys). No public query lists
+  the items of a record, and stored keys can lag the metadata. The plugin therefore never relies on membership:
+  exports come only from events on the item the person acted on, writes only follow Movie Paradise changes, any playback of
+  the user holds every application, resume out is off on Emby (P-4 revised), and alternate versions whose ids disagree make
+  a "mark played" non-exportable (BaseItem.MarkPlayed saves every version with TogglePlayed; MarkUnplayed only the one).
+  An MP change shows on every item Emby keeps on the same record, as a click in Emby does (P-13).
+- **Save reasons.** Emby 4.9 has no UpdateUserData reason; `UpdateHideFromResume` has the same value as `Import` (6), so
+  both arrive as Import and never export. The plugin's own saves use TogglePlayed (played changes) or UpdateUserRating.
+- **Access.** `BaseItem.IsVisible(user)` is `LibraryManager.FilterItemsToIdsForUser` (library access and parental rules); every
+  read and save goes through it.
+- **Playback.** `SessionInfo.NowPlayingItem` is only the last updated play; the host keeps its own set of plays from the
+  events and checks `SessionInfo.GetPlaySessionInfo(id)` live, never expiring a play by age.
+- **P-6.** The Trakt plugin's typed user setting "trakt": no setting type registered (Trakt not installed) or no setting is
+  Clear; a string AccessToken decides Clear or Blocked; any other shape, or an exception, is Unknown and blocks.
+- **To Watch.** `IPlaylistManager.CreatePlaylist` persists the playlist before the plugin can tag it with its owner token (a
+  provider id `MovieParadiseOwner` saved with `UpdateItem`), so the creation is journaled as attempted first; contents are
+  set by a diff of the playlist's entries (`InternalItemsQuery.ListIds`; entries removed by `ListItemEntryId`).
+- **Pages.** The user page (user menu: each person links themselves) and the admin page run their scripts from
+  `data-controller="__plugin/..."` modules, registered as their own plugin pages.
+
 ## Conclusions for the plan (inputs to Phase B/C)
 1. **Engine packaging:** the engine source is compiled INTO each host DLL (linked sources), which Emby requires.
    Jellyfin could load a separate DLL, but one shape for both is simpler. Shipped files: one DLL per host.

@@ -1,0 +1,47 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- Movie Paradise for Emby (Phase E2): ONE DLL. Emby loads only a plugin's own assembly from /config/plugins and does not
+       resolve its other DLLs (Phase S), so the engine (Core, Api, Persistence, Engine) and the Emby journal adapter are
+       compiled INTO this assembly from their sources (A-S1). The server's SDK, System.Text.Json, System.Memory and Emby's
+       SQLite are compile-only: the server provides them, nothing of them is shipped. -->
+  <PropertyGroup>
+    <TargetFramework>netstandard2.0</TargetFramework>
+    <RootNamespace>MovieParadise.Emby</RootNamespace>
+    <AssemblyName>MovieParadise.Emby</AssemblyName>
+    <Version>7.0.0.0</Version>
+    <EmbyLib>$(MSBuildThisFileDirectory)../../spike/lib/emby-4.9.1.90/</EmbyLib>
+    <!-- The OAuth client registered for this build ("oauth-apps media-server <app> emby", P-10); empty: linking stays off
+         until the admin sets a development client in the plugin's settings. -->
+    <MovieParadiseClientId Condition="'$(MovieParadiseClientId)' == ''"></MovieParadiseClientId>
+  </PropertyGroup>
+  <ItemGroup>
+    <AssemblyMetadata Include="MovieParadiseClientId" Value="$(MovieParadiseClientId)" />
+    <InternalsVisibleTo Include="MovieParadise.Emby.Host.Tests" />
+  </ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="MediaBrowser.Server.Core" ExcludeAssets="runtime" />
+    <PackageReference Include="System.Text.Json" ExcludeAssets="runtime" PrivateAssets="all" />
+    <PackageReference Include="System.Memory" ExcludeAssets="runtime" PrivateAssets="all" />
+  </ItemGroup>
+  <ItemGroup>
+    <Reference Include="SQLitePCL.pretty"><HintPath>$(EmbyLib)SQLitePCL.pretty.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="SQLitePCLRawEx.core"><HintPath>$(EmbyLib)SQLitePCLRawEx.core.dll</HintPath><Private>false</Private></Reference>
+  </ItemGroup>
+  <Target Name="RequireEmbyLib" BeforeTargets="Build">
+    <Error Condition="!Exists('$(EmbyLib)SQLitePCL.pretty.dll') Or !Exists('$(EmbyLib)SQLitePCLRawEx.core.dll')"
+           Text="The Emby plugin compiles against Emby's SQLite files in spike/lib/emby-4.9.1.90 (see spike/lib/README.md)." />
+  </Target>
+  <!-- The engine's sources, linked (their AssemblyInfo.cs only grants the test projects internals: left out). -->
+  <ItemGroup>
+    <Compile Include="../MovieParadise.Sync.Core/**/*.cs" Exclude="../MovieParadise.Sync.Core/obj/**;../MovieParadise.Sync.Core/bin/**;../MovieParadise.Sync.Core/AssemblyInfo.cs" LinkBase="Engine/Core" />
+    <Compile Include="../MovieParadise.Sync.Api/**/*.cs" Exclude="../MovieParadise.Sync.Api/obj/**;../MovieParadise.Sync.Api/bin/**;../MovieParadise.Sync.Api/AssemblyInfo.cs" LinkBase="Engine/Api" />
+    <Compile Include="../MovieParadise.Sync.Persistence/**/*.cs" Exclude="../MovieParadise.Sync.Persistence/obj/**;../MovieParadise.Sync.Persistence/bin/**;../MovieParadise.Sync.Persistence/AssemblyInfo.cs" LinkBase="Engine/Persistence" />
+    <Compile Include="../MovieParadise.Sync.Engine/**/*.cs" Exclude="../MovieParadise.Sync.Engine/obj/**;../MovieParadise.Sync.Engine/bin/**;../MovieParadise.Sync.Engine/AssemblyInfo.cs" LinkBase="Engine/Engine" />
+    <Compile Include="../MovieParadise.Sync.EmbySqlite/**/*.cs" Exclude="../MovieParadise.Sync.EmbySqlite/obj/**;../MovieParadise.Sync.EmbySqlite/bin/**" LinkBase="Engine/EmbySqlite" />
+  </ItemGroup>
+  <ItemGroup>
+    <EmbeddedResource Include="Pages/user.html" />
+    <EmbeddedResource Include="Pages/user.js" />
+    <EmbeddedResource Include="Pages/admin.html" />
+    <EmbeddedResource Include="Pages/admin.js" />
+  </ItemGroup>
+</Project>
