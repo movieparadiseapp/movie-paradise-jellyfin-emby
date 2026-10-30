@@ -1,0 +1,20 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <IsPackable>false</IsPackable>
+    <ImplicitUsings>enable</ImplicitUsings>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Microsoft.NET.Test.Sdk" />
+    <PackageReference Include="xunit" />
+    <PackageReference Include="xunit.runner.visualstudio" PrivateAssets="all" />
+    <PackageReference Include="Microsoft.Data.Sqlite" />
+  </ItemGroup>
+  <ItemGroup>
+    <Compile Include="../Shared/SqliteTestDatabase.cs" Link="Shared/SqliteTestDatabase.cs" />
+    <Compile Include="../Shared/FakeHandler.cs" Link="Shared/FakeHandler.cs" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="../../src/MovieParadise.Sync.Engine/MovieParadise.Sync.Engine.csproj" />
+  </ItemGroup>
+</Project>

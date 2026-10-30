@@ -154,6 +154,145 @@ CREATE TABLE pending_applications (
 );
 CREATE INDEX pending_by_item ON pending_applications (server_user, account, item_id, field);
 ",
+            // 2: the sync loop (C4 design v3). The read-only feed replica with its coverage fence, field intake, the
+            // server's provider-id index, the catalog's identity caches, acknowledged field writes and play links.
+            @"
+CREATE TABLE ticks (
+    id              INTEGER PRIMARY KEY CHECK (id = 1),
+    value           INTEGER NOT NULL
+);
+INSERT INTO ticks (id, value) VALUES (1, 0);
+ALTER TABLE feed_state ADD COLUMN replica INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE feed_state ADD COLUMN building INTEGER;
+ALTER TABLE feed_state ADD COLUMN traversal_tick INTEGER;
+ALTER TABLE feed_state ADD COLUMN covered_tick INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE feed_pages ADD COLUMN replica INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE feed_pages ADD COLUMN traversal_tick INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE feed_pages ADD COLUMN caught_up INTEGER NOT NULL DEFAULT 0;
+CREATE TABLE title_state (
+    server_user     TEXT NOT NULL,
+    account         INTEGER NOT NULL,
+    replica         INTEGER NOT NULL,
+    entity_key      TEXT NOT NULL,
+    media_id        INTEGER,
+    media_type      TEXT,
+    state           BLOB NOT NULL,
+    seq             INTEGER NOT NULL,
+    PRIMARY KEY (server_user, account, replica, entity_key)
+);
+CREATE TABLE title_ids (
+    server_user     TEXT NOT NULL,
+    account         INTEGER NOT NULL,
+    replica         INTEGER NOT NULL,
+    provider        TEXT NOT NULL,
+    value           TEXT NOT NULL,
+    media_type      TEXT NOT NULL,
+    media_id        INTEGER NOT NULL,
+    PRIMARY KEY (server_user, account, replica, provider, value, media_type, media_id)
+);
+CREATE INDEX title_ids_by_media ON title_ids (server_user, account, replica, media_id);
+CREATE TABLE observed_fields (
+    server_user     TEXT NOT NULL,
+    item_id         TEXT NOT NULL,
+    field           TEXT NOT NULL,
+    value           TEXT,
+    provenance      TEXT NOT NULL,
+    observed_at     INTEGER NOT NULL,
+    PRIMARY KEY (server_user, item_id, field)
+);
+CREATE TABLE server_items (
+    item_id         TEXT PRIMARY KEY,
+    kind            TEXT NOT NULL,
+    tmdb            TEXT,
+    tvdb            TEXT,
+    imdb            TEXT,
+    series_item     TEXT,
+    series_tmdb     TEXT,
+    series_tvdb     TEXT,
+    series_imdb     TEXT,
+    season          INTEGER,
+    number          INTEGER,
+    number_end      INTEGER,
+    last_seen       INTEGER NOT NULL
+);
+CREATE INDEX server_items_tmdb ON server_items (kind, tmdb);
+CREATE INDEX server_items_tvdb ON server_items (kind, tvdb);
+CREATE INDEX server_items_imdb ON server_items (kind, imdb);
+CREATE INDEX server_items_series ON server_items (series_item);
+CREATE TABLE title_lookup (
+    ref             TEXT PRIMARY KEY,
+    state           TEXT NOT NULL,
+    mp_id           INTEGER,
+    media_type      TEXT,
+    ids             TEXT,
+    checked_at      INTEGER NOT NULL
+);
+CREATE TABLE index_state (
+    show_mp_id      INTEGER PRIMARY KEY,
+    complete        INTEGER NOT NULL,
+    stamp           TEXT,
+    built_at        INTEGER NOT NULL
+);
+CREATE TABLE episode_index (
+    show_mp_id      INTEGER NOT NULL,
+    episode_mp_id   INTEGER NOT NULL,
+    tvdb            TEXT,
+    tmdb            TEXT,
+    season          INTEGER,
+    number          INTEGER,
+    PRIMARY KEY (show_mp_id, episode_mp_id)
+);
+CREATE TABLE index_traversal (
+    server_user     TEXT NOT NULL,
+    account         INTEGER NOT NULL,
+    show_mp_id      INTEGER NOT NULL,
+    epoch           INTEGER NOT NULL,
+    cursor          TEXT NOT NULL,
+    started_at      INTEGER NOT NULL,
+    PRIMARY KEY (server_user, account, show_mp_id)
+);
+CREATE TABLE index_traversal_episodes (
+    server_user     TEXT NOT NULL,
+    account         INTEGER NOT NULL,
+    show_mp_id      INTEGER NOT NULL,
+    episode_mp_id   INTEGER NOT NULL,
+    tvdb            TEXT,
+    tmdb            TEXT,
+    season          INTEGER,
+    number          INTEGER,
+    PRIMARY KEY (server_user, account, show_mp_id, episode_mp_id)
+);
+CREATE TABLE baseline_state (
+    server_user     TEXT PRIMARY KEY,
+    completed_at    INTEGER NOT NULL
+);
+CREATE TABLE field_snapshots (
+    server_user     TEXT NOT NULL,
+    account         INTEGER NOT NULL,
+    item_key        TEXT NOT NULL,
+    field           TEXT NOT NULL,
+    mp_value        TEXT,
+    server_value    TEXT,
+    PRIMARY KEY (server_user, account, item_key, field)
+);
+CREATE TABLE field_acks (
+    server_user     TEXT NOT NULL,
+    account         INTEGER NOT NULL,
+    target          TEXT NOT NULL,
+    field           TEXT NOT NULL,
+    value           TEXT,
+    ack_tick        INTEGER NOT NULL,
+    PRIMARY KEY (server_user, account, target, field)
+);
+ALTER TABLE plays ADD COLUMN generation INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE plays ADD COLUMN multi INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE request_items ADD COLUMN cost INTEGER NOT NULL DEFAULT 1;
+ALTER TABLE actions ADD COLUMN play_id TEXT;
+ALTER TABLE actions ADD COLUMN target_key TEXT;
+ALTER TABLE actions ADD COLUMN watch INTEGER NOT NULL DEFAULT 0;
+CREATE INDEX actions_by_play ON actions (server_user, account, play_id);
+CREATE INDEX actions_by_target ON actions (server_user, account, target_key, kind, state);
+",
         };
 
         public static int LatestVersion => Migrations.Length;

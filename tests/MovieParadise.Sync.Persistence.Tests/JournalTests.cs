@@ -3,99 +3,10 @@ using Microsoft.Data.Sqlite;
 using MovieParadise.Sync.Api;
 using MovieParadise.Sync.Core;
 using MovieParadise.Sync.Persistence;
+using MovieParadise.Sync.TestSupport;
 using Xunit;
 
 namespace MovieParadise.Sync.Persistence.Tests;
-
-/// <summary>The session interface over Microsoft.Data.Sqlite (the Jellyfin host's driver), on a real file.</summary>
-internal sealed class MsSqliteDatabase : ISqlDatabase
-{
-    private readonly string _cs;
-
-    public MsSqliteDatabase(string path)
-    {
-        _cs = new SqliteConnectionStringBuilder { DataSource = path, Pooling = false }.ToString();
-    }
-
-    public ISqlTransaction Begin() => new Tx(_cs);
-
-    private sealed class Tx : ISqlTransaction
-    {
-        private readonly SqliteConnection _conn;
-        private readonly SqliteTransaction _tx;
-
-        public Tx(string cs)
-        {
-            _conn = new SqliteConnection(cs);
-            _conn.Open();
-            _tx = _conn.BeginTransaction(deferred: false);
-        }
-
-        private SqliteCommand Command(string sql, object?[] args)
-        {
-            var cmd = _conn.CreateCommand();
-            cmd.Transaction = _tx;
-            cmd.CommandText = sql;
-            for (var i = 0; i < args.Length; i++)
-            {
-                cmd.Parameters.AddWithValue("$" + (i + 1), args[i] ?? DBNull.Value);
-            }
-            return cmd;
-        }
-
-        public int Execute(string sql, params object?[] args)
-        {
-            using var cmd = Command(sql, args);
-            return cmd.ExecuteNonQuery();
-        }
-
-        public IReadOnlyList<SqlRow> Query(string sql, params object?[] args)
-        {
-            using var cmd = Command(sql, args);
-            using var r = cmd.ExecuteReader();
-            var rows = new List<SqlRow>();
-            while (r.Read())
-            {
-                var values = new object?[r.FieldCount];
-                r.GetValues(values!);
-                rows.Add(new SqlRow(values));
-            }
-            return rows;
-        }
-
-        public void Commit() => _tx.Commit();
-
-        public void Dispose()
-        {
-            _tx.Dispose();
-            _conn.Dispose();
-        }
-    }
-}
-
-internal sealed class JournalFixture : IDisposable
-{
-    public readonly string Path = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "mp-journal-" + Guid.NewGuid().ToString("N") + ".db");
-
-    public MsSqliteDatabase Open()
-    {
-        var db = new MsSqliteDatabase(Path);
-        Schema.Migrate(db);
-        return db;
-    }
-
-    public void Dispose()
-    {
-        SqliteConnection.ClearAllPools();
-        foreach (var f in new[] { Path, Path + "-wal", Path + "-shm", Path + "-journal" })
-        {
-            if (File.Exists(f))
-            {
-                File.Delete(f);
-            }
-        }
-    }
-}
 
 public class JournalTests : IDisposable
 {
@@ -218,15 +129,75 @@ public class JournalTests : IDisposable
         {
             Assert.Empty(Actions.Open(tx, A, 10));
             Assert.Equal(req.IdempotencyKey, Assert.Single(Outbox.Due(tx, A, gen, T0, 10)).Request.IdempotencyKey);
-            Actions.RecordItemOutcome(tx, req.Id, 0, "ok", null, true, false, T0);
-            Actions.RecordItemOutcome(tx, req.Id, 1, "deferred", "quota_exceeded", false, false, T0);
+            Assert.True(Actions.RecordItemOutcome(tx, req.Id, 0, "ok", null, true, false, T0));
+            Assert.False(Actions.RecordItemOutcome(tx, req.Id, 1, "deferred", "quota_exceeded", false, false, T0));
             Assert.Equal(Actions.Done, Actions.Get(tx, A, a1)!.State);
             Assert.Equal(Actions.Frozen, Actions.Get(tx, A, a2)!.State);
-            Actions.RecordItemOutcome(tx, req.Id, 1, "invalid", "bad_field", true, true, T0);
+            var mid = Actions.Summary(tx, req.Id);
+            Assert.Equal((2, 1, 1, 0), (mid.Total, mid.Open, mid.Accepted, mid.Refused));
+            // r32 #2: the retry replays item 0's final ok: nothing moves (the caller runs no side effect).
+            Assert.False(Actions.RecordItemOutcome(tx, req.Id, 0, "ok", null, true, false, T0));
+            Assert.False(Actions.RecordItemOutcome(tx, req.Id, 0, "deferred", "quota_exceeded", false, false, T0));
+            Assert.True(Actions.RecordItemOutcome(tx, req.Id, 1, "invalid", "bad_field", true, true, T0));
             Assert.Equal(Actions.Review, Actions.Get(tx, A, a2)!.State);
+            Assert.False(Actions.RecordItemOutcome(tx, req.Id, 1, "ok", null, true, false, T0));
+            Assert.Equal(Actions.Review, Actions.Get(tx, A, a2)!.State);
+            Assert.Equal(("ok", 1L), (tx.Query("SELECT status, final FROM request_items WHERE request_id = $1 AND item_index = 0", req.Id.ToString("N"))[0].Text(0),
+                tx.Query("SELECT final FROM request_items WHERE request_id = $1 AND item_index = 0", req.Id.ToString("N"))[0].Long(0)!.Value));
+            var end = Actions.Summary(tx, req.Id);
+            Assert.Equal((2, 0, 1, 1), (end.Total, end.Open, end.Accepted, end.Refused));
             Assert.True(Outbox.Finish(tx, req.Id, Outbox.Done, "processed", null));
             Assert.False(Outbox.Finish(tx, req.Id, Outbox.Done, "processed", null));
             tx.Commit();
+        }
+    }
+
+    // r32: a multi-episode file freezes every covered episode into its one request, all or nothing.
+    [Fact]
+    public void AMultiEpisodeCompletionFreezesEveryCoveredEpisode()
+    {
+        var db = _f.Open();
+        var gen = LinkNow(db, 100);
+        using (var tx = db.Begin())
+        {
+            Assert.Throws<ArgumentException>(() => Plays.Start(tx, A, "file-1", "sess-m0", CompletionRoute.Scrobble, gen, true, T0));
+        }
+        PlayRecord play;
+        string e1, e2, e3;
+        using (var tx = db.Begin())
+        {
+            play = Plays.Start(tx, A, "file-1", "sess-m", CompletionRoute.History, gen, true, T0);
+            e1 = Actions.Record(tx, A, "completion", "file-1", T0, "{\"episode\":1}", PlayedProvenance.Observed, T0);
+            e2 = Actions.Record(tx, A, "completion", "file-1", T0, "{\"episode\":2}", PlayedProvenance.Observed, T0);
+            e3 = Actions.Record(tx, A, "completion", "file-1", T0, "{\"episode\":3}", PlayedProvenance.Observed, T0);
+            Actions.Map(tx, A, e1, "mp:9", "tvdb:1", 1, T0);
+            Actions.Map(tx, A, e2, "mp:9", "tvdb:2", 1, T0);
+            tx.Commit();
+        }
+        Assert.Equal((gen, true), (play.Generation, play.Multi));
+        var req = FrozenRequest.Freeze("POST", "v1/sync/history", new byte[] { 1 }, gen, T0);
+        // One covered episode unmapped: nothing is frozen and the play stays NotAttempted.
+        using (var tx = db.Begin())
+        {
+            Assert.Throws<FreezeRefusedException>(() => Plays.BeginAttempt(tx, A, gen, play.Id, new[] { e1, e2, e3 }, "completion", req, 3, T0));
+        }
+        using (var tx = db.Begin())
+        {
+            Assert.Equal(CompletionState.NotAttempted, Plays.Get(tx, A, "sess-m")!.State);
+            Assert.Empty(Outbox.Due(tx, A, gen, T0, 10));
+            Actions.Map(tx, A, e3, "mp:9", "tvdb:3", 1, T0);
+            Assert.True(Plays.BeginAttempt(tx, A, gen, play.Id, new[] { e1, e2, e3 }, "completion", req, 3, T0));
+            tx.Commit();
+        }
+        using (var tx = db.Begin())
+        {
+            var p = Plays.Get(tx, A, "sess-m")!;
+            Assert.Equal((CompletionState.Attempted, e1, req.Id), (p.State, p.ActionId, p.RequestId!.Value));
+            Assert.Equal(3, Actions.Summary(tx, req.Id).Total);
+            foreach (var a in new[] { e1, e2, e3 })
+            {
+                Assert.Equal(Actions.Frozen, Actions.Get(tx, A, a)!.State);
+            }
         }
     }
 
@@ -239,8 +210,8 @@ public class JournalTests : IDisposable
         string act1, act2;
         using (var tx = db.Begin())
         {
-            first = Plays.Start(tx, A, "item-1", "sess-1", CompletionRoute.Scrobble, T0);
-            Assert.Equal(first.Id, Plays.Start(tx, A, "item-1", "sess-1", CompletionRoute.History, T0).Id);
+            first = Plays.Start(tx, A, "item-1", "sess-1", CompletionRoute.Scrobble, gen, false, T0);
+            Assert.Equal(first.Id, Plays.Start(tx, A, "item-1", "sess-1", CompletionRoute.History, gen, false, T0).Id);
             stale = Plays.Get(tx, A, "sess-1")!;
             act1 = Actions.Record(tx, A, "completion", "item-1", T0, "{}", PlayedProvenance.Observed, T0);
             act2 = Actions.Record(tx, A, "completion", "item-1", T0, "{}", PlayedProvenance.Observed, T0);
@@ -253,19 +224,19 @@ public class JournalTests : IDisposable
         // An uncommitted freeze leaves nothing, and the snapshot is not changed by it.
         using (var tx = db.Begin())
         {
-            Assert.True(Plays.BeginAttempt(tx, A, gen, first.Id, act1, "completion", r1, 0, T0));
+            Assert.True(Plays.BeginAttempt(tx, A, gen, first.Id, new[] { act1 }, "completion", r1, 0, T0));
         }
         Assert.Equal(CompletionState.NotAttempted, first.State);
         using (var tx = db.Begin())
         {
-            Assert.True(Plays.BeginAttempt(tx, A, gen, first.Id, act1, "completion", r1, 0, T0));
+            Assert.True(Plays.BeginAttempt(tx, A, gen, first.Id, new[] { act1 }, "completion", r1, 0, T0));
             tx.Commit();
         }
         // Another handler with its old NotAttempted snapshot loses: no second request.
         using (var tx = db.Begin())
         {
             Assert.Equal(CompletionState.NotAttempted, stale.State);
-            Assert.False(Plays.BeginAttempt(tx, A, gen, stale.Id, act2, "completion", r2, 0, T0));
+            Assert.False(Plays.BeginAttempt(tx, A, gen, stale.Id, new[] { act2 }, "completion", r2, 0, T0));
             Assert.False(Plays.SwitchRoute(tx, A, stale.Id, CompletionRoute.History, T0));
             tx.Commit();
         }
@@ -296,7 +267,7 @@ public class JournalTests : IDisposable
             Actions.Map(tx, A, act, "mp:1", null, 1, T0);
             var open = Actions.Record(tx, A, "favorite", "item-2", T0, "{}", PlayedProvenance.Explicit, T0);
             Actions.Freeze(tx, A, genA, "field", req, 1, new[] { act }, T0);
-            Plays.Start(tx, A, "item-3", "sess-a", CompletionRoute.History, T0);
+            Plays.Start(tx, A, "item-3", "sess-a", CompletionRoute.History, genA, false, T0);
             ItemClassification.RecordIfAbsent(tx, "user-1", "item-1", PlayedProvenance.Baseline, T0);
             tx.Commit();
         }

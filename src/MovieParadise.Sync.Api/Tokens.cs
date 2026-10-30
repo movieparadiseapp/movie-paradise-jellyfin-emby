@@ -43,6 +43,45 @@ namespace MovieParadise.Sync.Api
         public long Generation { get; set; }
 
         public ConnectionRecord Copy() => (ConnectionRecord)MemberwiseClone();
+
+        /// <summary>The link this record is: its account and generation.</summary>
+        public LinkBinding Binding => new LinkBinding(Account, Generation);
+    }
+
+    /// <summary>
+    /// The link a request was prepared for (C4 step 0): the Movie Paradise account and the journal's link generation.
+    /// A token is handed out only for the link the caller expects, so nothing prepared under one link goes out under
+    /// another.
+    /// </summary>
+    public readonly struct LinkBinding : IEquatable<LinkBinding>
+    {
+        public LinkBinding(long account, long generation)
+        {
+            Account = account;
+            Generation = generation;
+        }
+
+        public long Account { get; }
+        public long Generation { get; }
+
+        public bool Equals(LinkBinding other) => Account == other.Account && Generation == other.Generation;
+        public override bool Equals(object? obj) => obj is LinkBinding other && Equals(other);
+        public override int GetHashCode() => unchecked((int)(Account * 397) ^ (int)Generation);
+        public override string ToString() => $"account {Account}, generation {Generation}";
+    }
+
+    /// <summary>The stored link is no longer the one the caller prepared its request for: nothing may be sent.</summary>
+    public sealed class LinkChangedException : Exception
+    {
+        public LinkChangedException(LinkBinding expected, LinkBinding stored)
+            : base($"the link changed: expected {expected}, stored {stored}")
+        {
+            Expected = expected;
+            Stored = stored;
+        }
+
+        public LinkBinding Expected { get; }
+        public LinkBinding Stored { get; }
     }
 
     /// <summary>The connection's storage: Save replaces the whole record atomically (one transaction).</summary>
@@ -143,8 +182,13 @@ namespace MovieParadise.Sync.Api
             }
         }
 
-        /// <summary>A usable access token, refreshing it first when it is about to expire (or <paramref name="force"/> after a 401).</summary>
-        public async Task<string> AccessTokenAsync(bool force, CancellationToken ct)
+        /// <summary>
+        /// A usable access token of the <paramref name="expected"/> link, refreshing it first when it is about to expire
+        /// (or <paramref name="force"/> after a 401). It refuses (<see cref="LinkChangedException"/>) unless the stored
+        /// connection is that link, before anything is minted or sent; a link that needs relinking refuses with
+        /// <see cref="NeedsRelinkException"/>.
+        /// </summary>
+        public async Task<string> AccessTokenAsync(LinkBinding expected, bool force, CancellationToken ct)
         {
             await _lock.WaitAsync(ct).ConfigureAwait(false);
             try
@@ -153,6 +197,10 @@ namespace MovieParadise.Sync.Api
                 if (rec == null || rec.State != ConnectionState.Linked)
                 {
                     throw new NeedsRelinkException("the connection is not linked");
+                }
+                if (!rec.Binding.Equals(expected))
+                {
+                    throw new LinkChangedException(expected, rec.Binding);
                 }
                 if (!force && rec.AccessExpiresAt - _now() > RefreshMargin)
                 {

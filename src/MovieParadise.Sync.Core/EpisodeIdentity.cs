@@ -46,16 +46,20 @@ namespace MovieParadise.Sync.Core
     /// <summary>One episode as Movie Paradise lists it (GET /v1/titles/{ref}/episodes: season, number, ids).</summary>
     public sealed class MpEpisode
     {
-        public MpEpisode(int season, int number, ProviderIds ids)
+        public MpEpisode(int season, int number, ProviderIds ids, long mpId = 0)
         {
             Season = season;
             Number = number;
             Ids = ids;
+            MpId = mpId;
         }
 
         public int Season { get; }
         public int Number { get; }
         public ProviderIds Ids { get; }
+
+        /// <summary>Movie Paradise's own episode id (ids.mp), 0 when unknown.</summary>
+        public long MpId { get; }
     }
 
     public enum EpisodeMatchKind

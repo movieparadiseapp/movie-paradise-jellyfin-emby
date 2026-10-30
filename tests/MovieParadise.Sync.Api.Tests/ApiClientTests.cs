@@ -2,46 +2,10 @@ using System.Net;
 using System.Net.Http;
 using System.Text;
 using MovieParadise.Sync.Api;
+using MovieParadise.Sync.TestSupport;
 using Xunit;
 
 namespace MovieParadise.Sync.Api.Tests;
-
-/// <summary>A scripted server: each request takes the next answer (or throws), and is recorded.</summary>
-internal sealed class FakeHandler : HttpMessageHandler
-{
-    private readonly Queue<Func<HttpRequestMessage, HttpResponseMessage>> _answers = new();
-    public readonly List<(HttpRequestMessage Request, string Body)> Seen = new();
-
-    public FakeHandler Then(HttpStatusCode status, string json, params (string, string)[] headers)
-    {
-        _answers.Enqueue(_ =>
-        {
-            var r = new HttpResponseMessage(status) { Content = new StringContent(json, Encoding.UTF8, "application/json") };
-            foreach (var (k, v) in headers)
-            {
-                if (!r.Headers.TryAddWithoutValidation(k, v))
-                {
-                    r.Content.Headers.TryAddWithoutValidation(k, v);
-                }
-            }
-            return r;
-        });
-        return this;
-    }
-
-    public FakeHandler ThenThrow()
-    {
-        _answers.Enqueue(_ => throw new HttpRequestException("connection reset"));
-        return this;
-    }
-
-    protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
-    {
-        var body = request.Content == null ? "" : await request.Content.ReadAsStringAsync(ct);
-        Seen.Add((request, body));
-        return _answers.Dequeue()(request);
-    }
-}
 
 internal sealed class MemoryStore : IConnectionStore
 {
@@ -112,6 +76,7 @@ public class TransportTests
 public class TokenCoordinatorTests
 {
     private static readonly DateTimeOffset T0 = new(2026, 10, 30, 12, 0, 0, TimeSpan.Zero);
+    private static readonly LinkBinding L = new(77, 4);
 
     private static (TokenCoordinator, MemoryStore, FakeHandler) Setup(TimeSpan accessLeft)
     {
@@ -120,6 +85,7 @@ public class TokenCoordinatorTests
             Record = new ConnectionRecord
             {
                 State = ConnectionState.Linked, AccessToken = "a1", RefreshToken = "r1", AccessExpiresAt = T0 + accessLeft, Scope = "library:read",
+                Account = 77, Generation = 4,
             },
         };
         var h = new FakeHandler();
@@ -131,7 +97,7 @@ public class TokenCoordinatorTests
     public async Task AFreshTokenIsReturnedWithoutARefresh()
     {
         var (c, _, h) = Setup(TimeSpan.FromMinutes(10));
-        Assert.Equal("a1", await c.AccessTokenAsync(false, CancellationToken.None));
+        Assert.Equal("a1", await c.AccessTokenAsync(L, false, CancellationToken.None));
         Assert.Empty(h.Seen);
     }
 
@@ -140,7 +106,7 @@ public class TokenCoordinatorTests
     {
         var (c, store, h) = Setup(TimeSpan.FromSeconds(30));
         h.Then(HttpStatusCode.OK, "{\"access_token\":\"a2\",\"expires_in\":900,\"refresh_token\":\"r2\",\"scope\":\"library:read library:write\"}");
-        Assert.Equal("a2", await c.AccessTokenAsync(false, CancellationToken.None));
+        Assert.Equal("a2", await c.AccessTokenAsync(L, false, CancellationToken.None));
         Assert.Equal(new[] { ConnectionState.RefreshInFlight, ConnectionState.Linked }, store.Saved);
         Assert.Equal(("a2", "r2", "library:read library:write"), (store.Record!.AccessToken, store.Record.RefreshToken, store.Record.Scope));
         Assert.Equal(T0.AddSeconds(900), store.Record.AccessExpiresAt);
@@ -161,9 +127,9 @@ public class TokenCoordinatorTests
     {
         var (c, store, h) = Setup(TimeSpan.Zero);
         h.Then(status, body);
-        await Assert.ThrowsAsync<NeedsRelinkException>(() => c.AccessTokenAsync(false, CancellationToken.None));
+        await Assert.ThrowsAsync<NeedsRelinkException>(() => c.AccessTokenAsync(L, false, CancellationToken.None));
         Assert.Equal(ConnectionState.NeedsRelink, store.Record!.State);
-        await Assert.ThrowsAsync<NeedsRelinkException>(() => c.AccessTokenAsync(false, CancellationToken.None));
+        await Assert.ThrowsAsync<NeedsRelinkException>(() => c.AccessTokenAsync(L, false, CancellationToken.None));
         Assert.Single(h.Seen);
     }
 
@@ -172,7 +138,7 @@ public class TokenCoordinatorTests
     {
         var (c, store, h) = Setup(TimeSpan.Zero);
         h.ThenThrow();
-        await Assert.ThrowsAsync<NeedsRelinkException>(() => c.AccessTokenAsync(false, CancellationToken.None));
+        await Assert.ThrowsAsync<NeedsRelinkException>(() => c.AccessTokenAsync(L, false, CancellationToken.None));
         Assert.Equal(ConnectionState.NeedsRelink, store.Record!.State);
     }
 
@@ -181,7 +147,7 @@ public class TokenCoordinatorTests
     {
         var (c, store, h) = Setup(TimeSpan.Zero);
         h.Then((HttpStatusCode)429, "{\"error\":\"temporarily_unavailable\"}", ("Retry-After", "12"));
-        var e = await Assert.ThrowsAsync<TemporarilyUnavailableException>(() => c.AccessTokenAsync(false, CancellationToken.None));
+        var e = await Assert.ThrowsAsync<TemporarilyUnavailableException>(() => c.AccessTokenAsync(L, false, CancellationToken.None));
         Assert.Equal(TimeSpan.FromSeconds(12), e.RetryAfter);
         Assert.Equal((ConnectionState.Linked, "r1"), (store.Record!.State, store.Record.RefreshToken));
     }
@@ -200,7 +166,7 @@ public class TokenCoordinatorTests
     {
         var (c, _, h) = Setup(TimeSpan.Zero);
         h.Then(HttpStatusCode.OK, "{\"access_token\":\"a2\",\"expires_in\":900,\"refresh_token\":\"r2\"}");
-        var tokens = await Task.WhenAll(Enumerable.Range(0, 5).Select(_ => c.AccessTokenAsync(false, CancellationToken.None)));
+        var tokens = await Task.WhenAll(Enumerable.Range(0, 5).Select(_ => c.AccessTokenAsync(L, false, CancellationToken.None)));
         Assert.All(tokens, t => Assert.Equal("a2", t));
         Assert.Single(h.Seen);
     }
@@ -210,8 +176,23 @@ public class TokenCoordinatorTests
     {
         var (c, store, h) = Setup(TimeSpan.FromMinutes(10));
         h.Then(HttpStatusCode.OK, "{\"access_token\":\"a3\",\"expires_in\":900,\"refresh_token\":\"r3\"}");
-        Assert.Equal("a3", await c.AccessTokenAsync(true, CancellationToken.None));
+        Assert.Equal("a3", await c.AccessTokenAsync(L, true, CancellationToken.None));
         Assert.Equal("r3", store.Record!.RefreshToken);
+    }
+
+    // C4 step 0: a token only for the link the caller prepared its request for, checked before any refresh.
+    [Theory]
+    [InlineData(78, 4)]
+    [InlineData(77, 5)]
+    [InlineData(77, 3)]
+    public async Task AnotherLinkGetsNoTokenAndNothingIsSpent(long account, long generation)
+    {
+        var (c, store, h) = Setup(TimeSpan.Zero);
+        var e = await Assert.ThrowsAsync<LinkChangedException>(() => c.AccessTokenAsync(new LinkBinding(account, generation), true, CancellationToken.None));
+        Assert.Equal((new LinkBinding(account, generation), L), (e.Expected, e.Stored));
+        Assert.Empty(h.Seen);
+        Assert.Empty(store.Saved);
+        Assert.Equal((ConnectionState.Linked, "r1"), (store.Record!.State, store.Record.RefreshToken));
     }
 }
 
@@ -435,6 +416,8 @@ public class OutboxAndOutcomeTests
 
 public class RefreshKeepsTheLinkTests
 {
+    private static readonly LinkBinding L = new(77, 4);
+
     [Fact]
     public async Task ARefreshKeepsTheAccountFamilyAndGeneration()
     {
@@ -448,7 +431,7 @@ public class RefreshKeepsTheLinkTests
         };
         var h = new FakeHandler().Then(HttpStatusCode.OK, "{\"access_token\":\"a2\",\"expires_in\":900,\"refresh_token\":\"r2\"}");
         var c = new TokenCoordinator(store, new PlatformTransport(new HttpClient(h), new Uri("https://developer-api.example/"), "t"), "c", "https://developer-api.example", () => t0);
-        await c.AccessTokenAsync(false, CancellationToken.None);
+        await c.AccessTokenAsync(L, false, CancellationToken.None);
         Assert.Equal((77L, 9001L, 4L, "r2"), (store.Record!.Account, store.Record.Family, store.Record.Generation, store.Record.RefreshToken));
     }
 }

@@ -68,7 +68,7 @@ namespace MovieParadise.Sync.Persistence
             return Task.CompletedTask;
         }
 
-        internal static ConnectionRecord? Load(ISqlTransaction tx, string serverUser)
+        public static ConnectionRecord? Load(ISqlTransaction tx, string serverUser)
         {
             var rows = tx.Query(@"SELECT state, access_token, access_expires, refresh_token, scope, username, account, family, generation
                 FROM connections WHERE server_user = $1", serverUser);
@@ -113,8 +113,8 @@ namespace MovieParadise.Sync.Persistence
 
     /// <summary>
     /// A new device-code link, in ONE transaction (r28): the connection row is replaced with the next generation, and
-    /// when the account changes, the old account's incoming work (feed state and pages, pending server applications,
-    /// field baselines, mappings) is deleted and its outgoing work (open actions, pending requests, open plays) is
+    /// when the account changes, the old account's incoming work (feed state and pages, its replica, acknowledged field
+    /// writes, pending server applications, field baselines, mappings) is deleted and its outgoing work (open actions, pending requests, open plays) is
     /// retired, so nothing queued for account A ever touches the server or Movie Paradise under account B. The
     /// server's own baseline classification (item_classification) is kept: it describes the server, not an account.
     /// A relink to the same account keeps its feed and baselines; its requests of older generations stay listed for
@@ -131,7 +131,8 @@ namespace MovieParadise.Sync.Persistence
             if (changed)
             {
                 var old = prev!.Account;
-                foreach (var table in new[] { "feed_state", "feed_pages", "pending_applications", "field_baselines", "mappings" })
+                foreach (var table in new[] { "feed_state", "feed_pages", "title_state", "title_ids", "field_acks", "field_snapshots", "index_traversal",
+                    "index_traversal_episodes", "pending_applications", "field_baselines", "mappings" })
                 {
                     tx.Execute("DELETE FROM " + table + " WHERE server_user = $1 AND account = $2", serverUser, old);
                 }
@@ -181,6 +182,17 @@ namespace MovieParadise.Sync.Persistence
     /// <summary>One original local action (a completed play, an explicit mark, a favorite or rating edit), kept as observed.</summary>
     public sealed class ActionRecord
     {
+        /// <summary>The play a completion action belongs to (null for other kinds).</summary>
+        public string? PlayId { get; set; }
+
+        /// <summary>The canonical target once mapped: "mp:&lt;title&gt;", or "mp:&lt;title&gt;/ep:&lt;episode&gt;" by the episode's own catalog id.</summary>
+        public string? TargetKey { get; set; }
+
+        /// <summary>The observation is a watch (a played mark, or a stop the API counts as a watch).</summary>
+        public bool Watch { get; set; }
+
+        public DateTimeOffset CreatedAt { get; set; }
+
         public string Id { get; set; } = "";
         public string Kind { get; set; } = "";
         public string ItemId { get; set; } = "";
@@ -215,14 +227,67 @@ namespace MovieParadise.Sync.Persistence
         public const string Retired = "retired";
 
         public static string Record(ISqlTransaction tx, Scope s, string kind, string itemId, DateTimeOffset observedAt, string payload,
-            PlayedProvenance provenance, DateTimeOffset now)
+            PlayedProvenance provenance, DateTimeOffset now, string? playId = null, bool watch = false)
         {
             var id = Guid.NewGuid().ToString("N");
-            tx.Execute(@"INSERT INTO actions (id, server_user, account, kind, item_id, observed_at, payload, provenance, state, created_at, updated_at)
-                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $10)",
-                id, s.ServerUser, s.Account, kind, itemId, Time.ToMs(observedAt), payload, provenance.ToString(), Pending, Time.ToMs(now));
+            tx.Execute(@"INSERT INTO actions (id, server_user, account, kind, item_id, observed_at, payload, provenance, state, created_at, updated_at, play_id, watch)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $10, $11, $12)",
+                id, s.ServerUser, s.Account, kind, itemId, Time.ToMs(observedAt), payload, provenance.ToString(), Pending, Time.ToMs(now), playId, watch ? 1L : 0L);
             return id;
         }
+
+        /// <summary>A play's open completion actions, all of them, in recording order (r38: never a partial set of a file).</summary>
+        public static IReadOnlyList<ActionRecord> OpenForPlay(ISqlTransaction tx, Scope s, string playId)
+        {
+            var list = new List<ActionRecord>();
+            foreach (var r in tx.Query(Select + @" WHERE server_user = $1 AND account = $2 AND play_id = $3 AND state IN ($4, $5)
+                ORDER BY created_at, rowid", s.ServerUser, s.Account, playId, Pending, Mapped))
+            {
+                list.Add(Read(r));
+            }
+            return list;
+        }
+
+        /// <summary>
+        /// Whether a later observation of one of <paramref name="kinds"/> exists for the server item (in any state but
+        /// dropped or retired): a newer play or edit invalidates an older intent (r38).
+        /// </summary>
+        public static bool NewerForItem(ISqlTransaction tx, Scope s, string itemId, DateTimeOffset after, string exceptId, params string[] kinds)
+        {
+            foreach (var kind in kinds)
+            {
+                if (tx.Query(@"SELECT 1 FROM actions WHERE server_user = $1 AND account = $2 AND item_id = $3 AND kind = $4 AND id <> $5
+                    AND state NOT IN ($6, $7) AND observed_at > $8 LIMIT 1", s.ServerUser, s.Account, itemId, kind, exceptId, Dropped, Retired, Time.ToMs(after)).Count > 0)
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        /// <summary>
+        /// A later observation of the same kind mapped to the same CANONICAL target (any server item, any provider id
+        /// spelling: r39): the newer edit wins.
+        /// </summary>
+        public static bool NewerForTarget(ISqlTransaction tx, Scope s, string kind, string targetKey, DateTimeOffset after, string exceptId) =>
+            tx.Query(@"SELECT 1 FROM actions WHERE server_user = $1 AND account = $2 AND kind = $3 AND target_key = $4
+                AND id <> $5 AND state NOT IN ($6, $7) AND observed_at > $8 LIMIT 1",
+                s.ServerUser, s.Account, kind, targetKey, exceptId, Dropped, Retired, Time.ToMs(after)).Count > 0;
+
+        /// <summary>Whether a write of this kind to this canonical target sits in a request without a final answer (one in flight per target).</summary>
+        public static bool InFlightTarget(ISqlTransaction tx, Scope s, string kind, string targetKey) =>
+            tx.Query(@"SELECT 1 FROM actions WHERE server_user = $1 AND account = $2 AND kind = $3 AND target_key = $4 AND state = $5 LIMIT 1",
+                s.ServerUser, s.Account, kind, targetKey, Frozen).Count > 0;
+
+        /// <summary>
+        /// Whether a WATCH was observed after <paramref name="after"/> for the server item or for the canonical target
+        /// (any copy), by observation order, never by the watch's own date (r39): a played mark, or a stop the API counts
+        /// as a watch. Such a watch makes an earlier unwatch obsolete.
+        /// </summary>
+        public static bool NewerWatch(ISqlTransaction tx, Scope s, string itemId, string? targetKey, DateTimeOffset after, string exceptId) =>
+            tx.Query(@"SELECT 1 FROM actions WHERE server_user = $1 AND account = $2 AND watch = 1 AND (item_id = $3 OR target_key = $4)
+                AND id <> $5 AND state NOT IN ($6, $7) AND observed_at > $8 LIMIT 1",
+                s.ServerUser, s.Account, itemId, targetKey, exceptId, Dropped, Retired, Time.ToMs(after)).Count > 0;
 
         public static ActionRecord? Get(ISqlTransaction tx, Scope s, string id)
         {
@@ -242,11 +307,26 @@ namespace MovieParadise.Sync.Persistence
             return list;
         }
 
+        /// <summary>
+        /// Supersedes the open (pending or mapped) actions of one kind on one server item: a newer change of the same
+        /// field replaces them (C4 design v4, step 3: coalesced per field). A frozen one is never touched: the newer
+        /// change waits for it. Returns how many were dropped.
+        /// </summary>
+        public static int Supersede(ISqlTransaction tx, Scope s, string kind, string itemId, DateTimeOffset now) =>
+            tx.Execute(@"UPDATE actions SET state = $6, updated_at = $7 WHERE server_user = $1 AND account = $2 AND kind = $3 AND item_id = $4
+                AND state IN ($5, $8)", s.ServerUser, s.Account, kind, itemId, Pending, Dropped, Time.ToMs(now), Mapped);
+
+        /// <summary>Whether an action of this kind on this item sits in a request without a final answer (frozen).</summary>
+        public static bool InFlight(ISqlTransaction tx, Scope s, string kind, string itemId) =>
+            tx.Query("SELECT 1 FROM actions WHERE server_user = $1 AND account = $2 AND kind = $3 AND item_id = $4 AND state = $5 LIMIT 1",
+                s.ServerUser, s.Account, kind, itemId, Frozen).Count > 0;
+
         /// <summary>Maps a pending action (or remaps a mapped one) to its exact target under a mapping generation.</summary>
-        public static bool Map(ISqlTransaction tx, Scope s, string id, string mpRef, string? episodeRef, long mappingGeneration, DateTimeOffset now) =>
-            tx.Execute(@"UPDATE actions SET state = $4, mp_ref = $5, episode_ref = $6, mapping_gen = $7, updated_at = $8
+        public static bool Map(ISqlTransaction tx, Scope s, string id, string mpRef, string? episodeRef, long mappingGeneration, DateTimeOffset now,
+            string? targetKey = null) =>
+            tx.Execute(@"UPDATE actions SET state = $4, mp_ref = $5, episode_ref = $6, mapping_gen = $7, updated_at = $8, target_key = $10
                 WHERE id = $1 AND server_user = $2 AND account = $3 AND state IN ($9, $4)",
-                id, s.ServerUser, s.Account, Mapped, mpRef, episodeRef, mappingGeneration, Time.ToMs(now), Pending) == 1;
+                id, s.ServerUser, s.Account, Mapped, mpRef, episodeRef, mappingGeneration, Time.ToMs(now), Pending, targetKey ?? mpRef + (episodeRef == null ? "" : "/" + episodeRef)) == 1;
 
         /// <summary>Ends an action without a request (not exportable, a refused mapping, superseded).</summary>
         public static bool Finish(ISqlTransaction tx, Scope s, string id, string state, DateTimeOffset now) =>
@@ -260,8 +340,12 @@ namespace MovieParadise.Sync.Persistence
         /// nothing of it is written.
         /// </summary>
         public static bool Freeze(ISqlTransaction tx, Scope s, long generation, string kind, FrozenRequest req, long itemCost,
-            IReadOnlyList<string> actionIdsByIndex, DateTimeOffset now)
+            IReadOnlyList<string> actionIdsByIndex, DateTimeOffset now, IReadOnlyList<long>? itemCosts = null)
         {
+            if (itemCosts != null && itemCosts.Count != actionIdsByIndex.Count)
+            {
+                throw new ArgumentException("one cost per item");
+            }
             for (var i = 0; i < actionIdsByIndex.Count; i++)
             {
                 if (tx.Execute(@"UPDATE actions SET state = $4, updated_at = $5 WHERE id = $1 AND server_user = $2 AND account = $3 AND state = $6",
@@ -269,37 +353,100 @@ namespace MovieParadise.Sync.Persistence
                 {
                     throw new FreezeRefusedException();
                 }
-                tx.Execute("INSERT INTO request_items (request_id, item_index, action_id) VALUES ($1, $2, $3)",
-                    req.Id.ToString("N"), (long)i, actionIdsByIndex[i]);
+                tx.Execute("INSERT INTO request_items (request_id, item_index, action_id, cost) VALUES ($1, $2, $3, $4)",
+                    req.Id.ToString("N"), (long)i, actionIdsByIndex[i], itemCosts?[i] ?? 1L);
             }
             Outbox.Enqueue(tx, s, generation, kind, req, itemCost, now);
             return true;
         }
 
-        /// <summary>One request item's final or retryable answer; a final one ends its action (done, or review when refused).</summary>
-        public static void RecordItemOutcome(ISqlTransaction tx, Guid requestId, int index, string status, string? reason, bool final, bool needsReview, DateTimeOffset now)
+        /// <summary>
+        /// One request item's answer. The API replays a request's earlier final items on every retry (C4 design v4,
+        /// step 6), so an item moves to final ONCE: only a still non-final item is updated, and the result says
+        /// whether THIS answer made it final. Every side effect of a final answer (here: the action's done or
+        /// review; in the engine: a field acknowledgement, a baseline, a play transition) runs only when it returns
+        /// true, in the same transaction. A replayed or late answer for a final item changes nothing.
+        /// </summary>
+        public static bool RecordItemOutcome(ISqlTransaction tx, Guid requestId, int index, string status, string? reason, bool final, bool needsReview, DateTimeOffset now)
         {
-            tx.Execute("UPDATE request_items SET status = $3, reason = $4, final = $5 WHERE request_id = $1 AND item_index = $2",
-                requestId.ToString("N"), (long)index, status, reason, final ? 1L : 0L);
-            if (final)
+            var moved = tx.Execute("UPDATE request_items SET status = $3, reason = $4, final = $5 WHERE request_id = $1 AND item_index = $2 AND final = 0",
+                requestId.ToString("N"), (long)index, status, reason, final ? 1L : 0L) == 1;
+            if (!final || !moved)
             {
-                tx.Execute(@"UPDATE actions SET state = $2, updated_at = $3 WHERE state = $4
-                    AND id = (SELECT action_id FROM request_items WHERE request_id = $1 AND item_index = $5)",
-                    requestId.ToString("N"), needsReview ? Review : Done, Time.ToMs(now), Frozen, (long)index);
+                return false;
             }
+            tx.Execute(@"UPDATE actions SET state = $2, updated_at = $3 WHERE state = $4
+                AND id = (SELECT action_id FROM request_items WHERE request_id = $1 AND item_index = $5)",
+                requestId.ToString("N"), needsReview ? Review : Done, Time.ToMs(now), Frozen, (long)index);
+            return true;
         }
 
-        private const string Select = "SELECT id, kind, item_id, observed_at, payload, provenance, state, mp_ref, episode_ref, mapping_gen FROM actions";
+        /// <summary>The write items a retry of the request can still cost: its non-final items' costs (a watched removal = its plays).</summary>
+        public static long OpenCost(ISqlTransaction tx, Guid requestId) =>
+            tx.Query("SELECT COALESCE(SUM(cost), 0) FROM request_items WHERE request_id = $1 AND final = 0", requestId.ToString("N"))[0].Long(0)!.Value;
+
+        /// <summary>A request's items in body order: (index, action id, final).</summary>
+        public static IReadOnlyList<(int Index, string ActionId, bool Final)> ItemsOf(ISqlTransaction tx, Guid requestId)
+        {
+            var list = new List<(int, string, bool)>();
+            foreach (var r in tx.Query("SELECT item_index, action_id, final FROM request_items WHERE request_id = $1 ORDER BY item_index", requestId.ToString("N")))
+            {
+                list.Add(((int)r.Long(0)!.Value, r.Text(1)!, r.Long(2) == 1));
+            }
+            return list;
+        }
+
+        /// <summary>
+        /// Where a request's items stand, for the aggregate of a play that froze several (a multi-episode file): it
+        /// is Processed only when every item is final and accepted.
+        /// </summary>
+        public static RequestItemsSummary Summary(ISqlTransaction tx, Guid requestId)
+        {
+            var r = tx.Query(@"SELECT COUNT(*),
+                    COALESCE(SUM(CASE WHEN final = 0 THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN final = 1 AND status IN ('ok', 'already', 'processed', 'found') THEN 1 ELSE 0 END), 0)
+                FROM request_items WHERE request_id = $1", requestId.ToString("N"))[0];
+            var total = (int)r.Long(0)!.Value;
+            var open = (int)r.Long(1)!.Value;
+            var accepted = (int)r.Long(2)!.Value;
+            return new RequestItemsSummary(total, open, accepted, total - open - accepted);
+        }
+
+        private const string Select = "SELECT id, kind, item_id, observed_at, payload, provenance, state, mp_ref, episode_ref, mapping_gen, play_id, created_at, target_key, watch FROM actions";
 
         private static ActionRecord Read(SqlRow r) => new ActionRecord
         {
             Id = r.Text(0)!, Kind = r.Text(1)!, ItemId = r.Text(2)!, ObservedAt = Time.FromMs(r.Long(3)!.Value), Payload = r.Text(4)!,
             Provenance = (PlayedProvenance)Enum.Parse(typeof(PlayedProvenance), r.Text(5)!), State = r.Text(6)!,
-            MpRef = r.Text(7), EpisodeRef = r.Text(8), MappingGeneration = r.Long(9),
+            MpRef = r.Text(7), EpisodeRef = r.Text(8), MappingGeneration = r.Long(9), PlayId = r.Text(10),
+            CreatedAt = Time.FromMs(r.Long(11)!.Value), TargetKey = r.Text(12), Watch = r.Long(13) == 1,
         };
     }
 
     /// <summary>Thrown inside a freeze whose actions moved meanwhile: the caller's transaction must roll back.</summary>
+    /// <summary>A request's items: how many, how many are still open, and how the final ones ended.</summary>
+    public sealed class RequestItemsSummary
+    {
+        public RequestItemsSummary(int total, int open, int accepted, int refused)
+        {
+            Total = total;
+            Open = open;
+            Accepted = accepted;
+            Refused = refused;
+        }
+
+        public int Total { get; }
+
+        /// <summary>Items without a final answer yet (retried with the same key).</summary>
+        public int Open { get; }
+
+        /// <summary>Final ok or already.</summary>
+        public int Accepted { get; }
+
+        /// <summary>Final and refused (conflict, invalid, unresolved final): their actions went to review.</summary>
+        public int Refused { get; }
+    }
+
     public sealed class FreezeRefusedException : Exception
     {
         public FreezeRefusedException() : base("an action is no longer mapped: nothing was frozen") { }
@@ -323,6 +470,9 @@ namespace MovieParadise.Sync.Persistence
         public long ItemCost { get; }
         public int Attempts { get; }
         public string State { get; }
+
+        /// <summary>When it may be sent again (its own Retry-After or backoff).</summary>
+        public DateTimeOffset NextAttemptAt { get; internal set; }
 
         /// <summary>The last outcome as versioned JSON: {"v":1,"kind":...,"code":...}.</summary>
         public string? LastOutcome { get; }
@@ -352,6 +502,11 @@ namespace MovieParadise.Sync.Persistence
             Read(tx.Query(Select + @" WHERE server_user = $1 AND account = $2 AND state = $3 AND generation = $4 AND next_attempt_at <= $5
                 ORDER BY created_at, rowid LIMIT $6", s.ServerUser, s.Account, Pending, generation, Time.ToMs(now), (long)limit));
 
+        /// <summary>Every pending request of <paramref name="generation"/>, due or not, oldest first.</summary>
+        public static IReadOnlyList<OutboxEntry> PendingOf(ISqlTransaction tx, Scope s, long generation) =>
+            Read(tx.Query(Select + " WHERE server_user = $1 AND account = $2 AND state = $3 AND generation = $4 ORDER BY created_at, rowid",
+                s.ServerUser, s.Account, Pending, generation));
+
         /// <summary>Pending requests of the same account frozen under an older link: never replayed (receipts are per token); reconciled.</summary>
         public static IReadOnlyList<OutboxEntry> FromOtherGenerations(ISqlTransaction tx, Scope s, long generation) =>
             Read(tx.Query(Select + " WHERE server_user = $1 AND account = $2 AND state = $3 AND generation <> $4 ORDER BY created_at, rowid",
@@ -370,7 +525,7 @@ namespace MovieParadise.Sync.Persistence
             tx.Execute("UPDATE outbox SET state = $2, last_outcome = $3 WHERE id = $1 AND state = $4",
                 id.ToString("N"), state, LinkTransition.OutcomeJson(outcomeKind, code), Pending) == 1;
 
-        private const string Select = "SELECT id, generation, kind, method, path, body, idem_key, item_cost, created_at, attempts, state, last_outcome FROM outbox";
+        private const string Select = "SELECT id, generation, kind, method, path, body, idem_key, item_cost, created_at, attempts, state, last_outcome, next_attempt_at FROM outbox";
 
         private static IReadOnlyList<OutboxEntry> Read(IReadOnlyList<SqlRow> rows)
         {
@@ -379,7 +534,10 @@ namespace MovieParadise.Sync.Persistence
             {
                 var req = new FrozenRequest(Guid.ParseExact(r.Text(0)!, "N"), r.Text(3)!, r.Text(4)!, r.Blob(5)!, r.Text(6)!,
                     r.Long(1)!.Value, Time.FromMs(r.Long(8)!.Value));
-                list.Add(new OutboxEntry(req, r.Text(2)!, r.Long(7)!.Value, (int)r.Long(9)!.Value, r.Text(10)!, r.Text(11)));
+                list.Add(new OutboxEntry(req, r.Text(2)!, r.Long(7)!.Value, (int)r.Long(9)!.Value, r.Text(10)!, r.Text(11))
+                {
+                    NextAttemptAt = Time.FromMs(r.Long(12)!.Value),
+                });
             }
             return list;
         }
@@ -395,25 +553,68 @@ namespace MovieParadise.Sync.Persistence
         public CompletionState State { get; internal set; }
         public string? ActionId { get; internal set; }
         public Guid? RequestId { get; internal set; }
+
+        /// <summary>The link generation the play started under: its live events go out only under that link (r31 #2).</summary>
+        public long Generation { get; internal set; }
+
+        /// <summary>A file covering several episodes: completion-only history, one item per covered episode.</summary>
+        public bool Multi { get; internal set; }
     }
 
     /// <summary>Plays: every transition is a conditional update on the STORED state (r28); a stale snapshot loses.</summary>
     public static class Plays
     {
-        /// <summary>Creates the play at its start (the route is chosen there); a repeated start of the session keeps the first.</summary>
-        public static PlayRecord Start(ISqlTransaction tx, Scope s, string itemId, string sessionId, CompletionRoute route, DateTimeOffset now)
+        /// <summary>
+        /// Creates the play at its start, under the link's current generation (the route is chosen there; a
+        /// multi-episode file is always History); a repeated start of the session keeps the first.
+        /// </summary>
+        public static PlayRecord Start(ISqlTransaction tx, Scope s, string itemId, string sessionId, CompletionRoute route, long generation, bool multi,
+            DateTimeOffset now)
         {
-            tx.Execute(@"INSERT INTO plays (id, server_user, account, item_id, session_id, route, state, created_at, updated_at)
-                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $8) ON CONFLICT (server_user, account, session_id) DO NOTHING",
+            if (multi && route != CompletionRoute.History)
+            {
+                throw new ArgumentException("a multi-episode file completes through history only");
+            }
+            tx.Execute(@"INSERT INTO plays (id, server_user, account, item_id, session_id, route, state, generation, multi, created_at, updated_at)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $10) ON CONFLICT (server_user, account, session_id) DO NOTHING",
                 Guid.NewGuid().ToString("N"), s.ServerUser, s.Account, itemId, sessionId, route.ToString(),
-                CompletionState.NotAttempted.ToString(), Time.ToMs(now));
+                CompletionState.NotAttempted.ToString(), generation, multi ? 1L : 0L, Time.ToMs(now));
             return Get(tx, s, sessionId)!;
         }
 
-        public static PlayRecord? Get(ISqlTransaction tx, Scope s, string sessionId)
+        public static PlayRecord? Get(ISqlTransaction tx, Scope s, string sessionId) =>
+            One(tx.Query(@"SELECT id, item_id, route, state, action_id, request_id, generation, multi, session_id FROM plays
+                WHERE server_user = $1 AND account = $2 AND session_id = $3", s.ServerUser, s.Account, sessionId));
+
+        /// <summary>
+        /// The account a server session belongs to, whatever the current link (r38): a session started under one
+        /// account never becomes another account's play.
+        /// </summary>
+        public static long? OwnerOf(ISqlTransaction tx, string serverUser, string sessionId)
         {
-            var rows = tx.Query("SELECT id, item_id, route, state, action_id, request_id FROM plays WHERE server_user = $1 AND account = $2 AND session_id = $3",
-                s.ServerUser, s.Account, sessionId);
+            var rows = tx.Query("SELECT account FROM plays WHERE server_user = $1 AND session_id = $2 ORDER BY created_at LIMIT 1", serverUser, sessionId);
+            return rows.Count == 0 ? (long?)null : rows[0].Long(0);
+        }
+
+        /// <summary>The scope's plays in <paramref name="state"/>, oldest first.</summary>
+        public static IReadOnlyList<PlayRecord> InState(ISqlTransaction tx, Scope s, CompletionState state, int limit)
+        {
+            var list = new List<PlayRecord>();
+            foreach (var r in tx.Query(@"SELECT id, item_id, route, state, action_id, request_id, generation, multi, session_id FROM plays
+                WHERE server_user = $1 AND account = $2 AND state = $3 ORDER BY updated_at, rowid LIMIT $4", s.ServerUser, s.Account, state.ToString(), (long)limit))
+            {
+                list.Add(One(new[] { r })!);
+            }
+            return list;
+        }
+
+        /// <summary>The play whose completion is the request (null: the request is not a completion).</summary>
+        public static PlayRecord? ByRequest(ISqlTransaction tx, Scope s, Guid requestId) =>
+            One(tx.Query(@"SELECT id, item_id, route, state, action_id, request_id, generation, multi, session_id FROM plays
+                WHERE server_user = $1 AND account = $2 AND request_id = $3", s.ServerUser, s.Account, requestId.ToString("N")));
+
+        private static PlayRecord? One(IReadOnlyList<SqlRow> rows)
+        {
             if (rows.Count == 0)
             {
                 return null;
@@ -421,33 +622,49 @@ namespace MovieParadise.Sync.Persistence
             var r = rows[0];
             return new PlayRecord
             {
-                Id = r.Text(0)!, ItemId = r.Text(1)!, SessionId = sessionId,
+                Id = r.Text(0)!, ItemId = r.Text(1)!, SessionId = r.Text(8)!,
                 Route = (CompletionRoute)Enum.Parse(typeof(CompletionRoute), r.Text(2)!),
                 State = (CompletionState)Enum.Parse(typeof(CompletionState), r.Text(3)!),
                 ActionId = r.Text(4),
                 RequestId = r.IsNull(5) ? (Guid?)null : Guid.ParseExact(r.Text(5)!, "N"),
+                Generation = r.Long(6)!.Value, Multi = r.Long(7) == 1,
             };
         }
 
         /// <summary>
         /// Freezes the play's completion (the core's BeginAttempt): the play's NotAttempted -> Attempted transition
-        /// FIRST, conditional on the stored state; only if it wins, the completion action is frozen into the request
-        /// (outbox row + request item) in the same transaction. False = another handler already froze this play:
-        /// nothing was written, and the caller reloads and retries the stored request.
+        /// FIRST, conditional on the stored state; only if it wins, the completion action(s) are frozen into the one
+        /// request (outbox row + a request item each) in the same transaction: one action for a single item, every
+        /// covered episode's action in order for a multi-episode file (the play keeps the first action id; the
+        /// request's items hold them all). False = another handler already froze this play: nothing was written,
+        /// and the caller reloads and retries the stored request.
         /// </summary>
-        public static bool BeginAttempt(ISqlTransaction tx, Scope s, long generation, string playId, string actionId, string kind,
+        public static bool BeginAttempt(ISqlTransaction tx, Scope s, long generation, string playId, IReadOnlyList<string> actionIds, string kind,
             FrozenRequest req, long itemCost, DateTimeOffset now)
         {
+            if (actionIds.Count == 0)
+            {
+                throw new ArgumentException("a completion freezes at least one action");
+            }
             if (tx.Execute(@"UPDATE plays SET state = $4, action_id = $5, request_id = $6, updated_at = $7
                 WHERE id = $1 AND server_user = $2 AND account = $3 AND state = $8",
-                playId, s.ServerUser, s.Account, CompletionState.Attempted.ToString(), actionId, req.Id.ToString("N"), Time.ToMs(now),
+                playId, s.ServerUser, s.Account, CompletionState.Attempted.ToString(), actionIds[0], req.Id.ToString("N"), Time.ToMs(now),
                 CompletionState.NotAttempted.ToString()) != 1)
             {
                 return false;
             }
-            Actions.Freeze(tx, s, generation, kind, req, itemCost, new[] { actionId }, now);
+            Actions.Freeze(tx, s, generation, kind, req, itemCost, actionIds, now);
             return true;
         }
+
+        /// <summary>
+        /// Links the play's completion action(s) at its stop, once: false if the play already has one (a repeated stop)
+        /// or moved on; the caller then rolls back the actions it recorded.
+        /// </summary>
+        public static bool SetCompletion(ISqlTransaction tx, Scope s, string playId, string firstActionId, DateTimeOffset now) =>
+            tx.Execute(@"UPDATE plays SET action_id = $4, updated_at = $5 WHERE id = $1 AND server_user = $2 AND account = $3
+                AND action_id IS NULL AND state = $6", playId, s.ServerUser, s.Account, firstActionId, Time.ToMs(now),
+                CompletionState.NotAttempted.ToString()) == 1;
 
         /// <summary>Switches a never-attempted play's route (the core allows it only there); false if the stored play moved on.</summary>
         public static bool SwitchRoute(ISqlTransaction tx, Scope s, string playId, CompletionRoute route, DateTimeOffset now) =>
@@ -461,6 +678,31 @@ namespace MovieParadise.Sync.Persistence
     }
 
     /// <summary>The last reconciled values of an item's field (favorites, ratings), JSON-encoded, per account.</summary>
+    /// <summary>
+    /// The comparison values of a field's first reconciliation (r38), kept from its first planning until a real baseline
+    /// is written: a refusal and a later replan compare with what both sides were when the change was first seen,
+    /// never with Movie Paradise's newer value. Not an acknowledged baseline.
+    /// </summary>
+    public static class Snapshots
+    {
+        public static FieldBaseline<T>? Get<T>(ISqlTransaction tx, Scope s, string itemKey, string field)
+        {
+            var rows = tx.Query(@"SELECT mp_value, server_value FROM field_snapshots
+                WHERE server_user = $1 AND account = $2 AND item_key = $3 AND field = $4", s.ServerUser, s.Account, itemKey, field);
+            return rows.Count == 0 ? (FieldBaseline<T>?)null
+                : new FieldBaseline<T>(JsonSerializer.Deserialize<T>(rows[0].Text(0)!)!, JsonSerializer.Deserialize<T>(rows[0].Text(1)!)!);
+        }
+
+        /// <summary>Records the snapshot unless one exists (the first planning's values win).</summary>
+        public static FieldBaseline<T> GetOrPut<T>(ISqlTransaction tx, Scope s, string itemKey, string field, FieldBaseline<T> first)
+        {
+            tx.Execute(@"INSERT INTO field_snapshots (server_user, account, item_key, field, mp_value, server_value) VALUES ($1, $2, $3, $4, $5, $6)
+                ON CONFLICT (server_user, account, item_key, field) DO NOTHING",
+                s.ServerUser, s.Account, itemKey, field, JsonSerializer.Serialize(first.Mp), JsonSerializer.Serialize(first.Server));
+            return Get<T>(tx, s, itemKey, field)!.Value;
+        }
+    }
+
     public static class Baselines
     {
         public static FieldBaseline<T> Get<T>(ISqlTransaction tx, Scope s, string itemKey, string field)
@@ -470,8 +712,11 @@ namespace MovieParadise.Sync.Persistence
             return rows.Count == 0 ? default : new FieldBaseline<T>(Decode<T>(rows[0].Text(0)), Decode<T>(rows[0].Text(1)));
         }
 
+        /// <summary>Writes the reconciled baseline; the field's first-comparison snapshot is no longer needed.</summary>
         public static void Put<T>(ISqlTransaction tx, Scope s, string itemKey, string field, FieldBaseline<T> b)
         {
+            tx.Execute("DELETE FROM field_snapshots WHERE server_user = $1 AND account = $2 AND item_key = $3 AND field = $4",
+                s.ServerUser, s.Account, itemKey, field);
             tx.Execute(@"INSERT INTO field_baselines (server_user, account, item_key, field, mp_value, server_value) VALUES ($1, $2, $3, $4, $5, $6)
                 ON CONFLICT (server_user, account, item_key, field) DO UPDATE SET mp_value = excluded.mp_value, server_value = excluded.server_value",
                 s.ServerUser, s.Account, itemKey, field, JsonSerializer.Serialize(b.Mp), JsonSerializer.Serialize(b.Server));
@@ -595,8 +840,13 @@ namespace MovieParadise.Sync.Persistence
         {
             var seq = tx.Query("SELECT COALESCE(MAX(seq), 0) + 1 FROM feed_pages WHERE server_user = $1 AND account = $2",
                 s.ServerUser, s.Account)[0].Long(0)!.Value;
-            tx.Execute("INSERT INTO feed_pages (server_user, account, seq, cursor_after, body) VALUES ($1, $2, $3, $4, $5)",
-                s.ServerUser, s.Account, seq, cursorAfter, body);
+            // The page belongs to the replica being filled (a rebuild's, else the current one) and to the traversal
+            // that asked for it (Replica.BeginTraversal); its caught_up moves the coverage fence when it is folded.
+            tx.Execute(@"INSERT INTO feed_pages (server_user, account, seq, cursor_after, body, replica, traversal_tick, caught_up)
+                VALUES ($1, $2, $3, $4, $5,
+                    COALESCE((SELECT COALESCE(building, replica) FROM feed_state WHERE server_user = $1 AND account = $2), 0),
+                    COALESCE((SELECT traversal_tick FROM feed_state WHERE server_user = $1 AND account = $2), 0), $6)",
+                s.ServerUser, s.Account, seq, cursorAfter, body, caughtUp ? 1L : 0L);
             tx.Execute(@"INSERT INTO feed_state (server_user, account, epoch, received_cursor, caught_up) VALUES ($1, $2, $3, $4, $5)
                 ON CONFLICT (server_user, account) DO UPDATE SET epoch = excluded.epoch, received_cursor = excluded.received_cursor,
                     caught_up = excluded.caught_up",

@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- The sync loop (Phase C4): the link gate, the feed replica, intake, identity, request building and the outbox
+       runner, over the core rules, the API client and the journal. netstandard2.0; no server types (the hosts implement
+       IMediaServerHost). -->
+  <PropertyGroup>
+    <TargetFramework>netstandard2.0</TargetFramework>
+    <RootNamespace>MovieParadise.Sync.Engine</RootNamespace>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="System.Text.Json" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="../MovieParadise.Sync.Core/MovieParadise.Sync.Core.csproj" />
+    <ProjectReference Include="../MovieParadise.Sync.Api/MovieParadise.Sync.Api.csproj" />
+    <ProjectReference Include="../MovieParadise.Sync.Persistence/MovieParadise.Sync.Persistence.csproj" />
+  </ItemGroup>
+</Project>

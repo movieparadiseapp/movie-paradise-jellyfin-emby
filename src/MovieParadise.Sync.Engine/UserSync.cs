@@ -1,0 +1,190 @@
+using System;
+using System.Net.Http;
+using System.Text.Json;
+using System.Threading;
+using System.Threading.Tasks;
+using MovieParadise.Sync.Api;
+using MovieParadise.Sync.Persistence;
+
+namespace MovieParadise.Sync.Engine
+{
+    /// <summary>
+    /// One server user's sync pass (C4a), all under the user's link gate: the capabilities (hourly: may this token
+    /// scrobble), the feed into the replica, then, once a complete replica exists, planning and the outbox, then the
+    /// queued live events. The parts are built for the link's account and rebuilt when it changes. A link that needs
+    /// relinking (or a released claim) stops the pass: nothing is sent until the person links again.
+    /// </summary>
+    public sealed class UserSync
+    {
+        public static readonly TimeSpan FeedEvery = TimeSpan.FromMinutes(5);
+        public static readonly TimeSpan CapabilitiesEvery = TimeSpan.FromHours(1);
+
+        private readonly ISqlDatabase _db;
+        private readonly string _serverUser;
+        private readonly PlatformTransport _transport;
+        private readonly TokenCoordinator _tokens;
+        private readonly IMediaServerHost _host;
+        private readonly LinkGate _gate;
+        private readonly string _playerId;
+        private readonly Func<SyncSwitches> _switches;
+        private readonly Func<DateTimeOffset> _now;
+        private readonly Random _jitter = new Random();
+        private Parts? _parts;
+        private volatile bool _scrobbleAllowed;
+        private DateTimeOffset _capabilitiesAt = DateTimeOffset.MinValue;
+
+        private sealed class Parts
+        {
+            public long Account;
+            public Pacer Pacer = null!;
+            public FeedFollower Feed = null!;
+            public OutboundPlanner Planner = null!;
+            public OutboxRunner Runner = null!;
+            public LiveScrobbler Live = null!;
+        }
+
+        public UserSync(ISqlDatabase db, string serverUser, PlatformTransport transport, string clientId, string resource, IMediaServerHost host,
+            LinkGate gate, string playerId, Func<SyncSwitches> switches, Func<DateTimeOffset>? now = null)
+        {
+            _db = db;
+            _serverUser = serverUser;
+            _transport = transport;
+            _now = now ?? (() => DateTimeOffset.UtcNow);
+            _tokens = new TokenCoordinator(new SqlConnectionStore(db, serverUser), transport, clientId, resource, _now);
+            _host = host;
+            _gate = gate;
+            _playerId = playerId;
+            _switches = switches;
+        }
+
+        /// <summary>Whether this user's token may scrobble (Premium), as last read; intake chooses play routes with it.</summary>
+        public bool ScrobbleAllowed => _scrobbleAllowed;
+
+        /// <summary>Queues a live playback event (from the host's thread).</summary>
+        public void Live(PlaybackEvent e) => _parts?.Live.Enqueue(e);
+
+        /// <summary>One pass; returns when the next should run (null: not linked, wait for a link).</summary>
+        public async Task<DateTimeOffset?> RunOnceAsync(CancellationToken ct)
+        {
+            using (var hold = await _gate.EnterAsync(_serverUser, ct).ConfigureAwait(false))
+            {
+                ConnectionRecord? conn;
+                using (var tx = _db.Begin())
+                {
+                    conn = SqlConnectionStore.Load(tx, _serverUser);
+                    tx.Commit();
+                }
+                if (conn == null || conn.State != ConnectionState.Linked)
+                {
+                    return null;
+                }
+                var link = conn.Binding;
+                var parts = PartsFor(conn.Account);
+                var next = _now() + FeedEvery + TimeSpan.FromSeconds(_jitter.Next(0, 30));
+                try
+                {
+                    await CapabilitiesAsync(hold, link, parts, ct).ConfigureAwait(false);
+                    var feed = await parts.Feed.FollowAsync(hold, link, ct).ConfigureAwait(false);
+                    if (feed.Kind == FeedRunKind.Wait)
+                    {
+                        next = Min(next, feed.NotBefore);
+                    }
+                    bool usable;
+                    using (var tx = _db.Begin())
+                    {
+                        usable = Replica.Generations(tx, new Scope(_serverUser, conn.Account)).Current != 0;
+                        tx.Commit();
+                    }
+                    if (usable)
+                    {
+                        // Outbound reconciliation reads the replica: only once a complete one exists.
+                        var planned = await parts.Planner.PlanAsync(hold, link, ct).ConfigureAwait(false);
+                        if (planned != null)
+                        {
+                            next = Min(next, planned.Value);
+                        }
+                        var due = await parts.Runner.RunAsync(hold, link, ct).ConfigureAwait(false);
+                        if (due != null)
+                        {
+                            next = Min(next, due.Value);
+                        }
+                    }
+                    await parts.Live.DrainAsync(hold, ct).ConfigureAwait(false);
+                    // Never sooner than a second from now: a pass that found nothing sendable never spins.
+                    return next < _now().AddSeconds(1) ? _now().AddSeconds(1) : next;
+                }
+                catch (TemporarilyUnavailableException e)
+                {
+                    return _now() + e.RetryAfter;
+                }
+                catch (NeedsRelinkException)
+                {
+                    return null;
+                }
+                catch (LinkChangedException)
+                {
+                    return _now(); // the link changed behind the gate: start again with the stored one
+                }
+                catch (IntegrationReleasedException)
+                {
+                    // The claim is gone: the connection cannot continue until the person links again.
+                    var released = conn.Copy();
+                    released.State = ConnectionState.NeedsRelink;
+                    await new SqlConnectionStore(_db, _serverUser).SaveAsync(released, CancellationToken.None).ConfigureAwait(false);
+                    return null;
+                }
+            }
+        }
+
+        private Parts PartsFor(long account)
+        {
+            if (_parts != null && _parts.Account == account)
+            {
+                return _parts;
+            }
+            var scope = new Scope(_serverUser, account);
+            var sender = new BoundSender(_serverUser, _tokens, _transport);
+            var pacer = new Pacer(_now);
+            var resolver = new IdentityResolver(_db, scope, sender, pacer, _now);
+            _parts = new Parts
+            {
+                Account = account,
+                Pacer = pacer,
+                Feed = new FeedFollower(_db, scope, sender, pacer, _now),
+                Planner = new OutboundPlanner(_db, scope, resolver, _host, _playerId, _switches, _now),
+                Runner = new OutboxRunner(_db, scope, sender, pacer, _host, _now),
+                Live = new LiveScrobbler(_db, scope, sender, resolver, pacer, _host, _playerId, _now),
+            };
+            _capabilitiesAt = DateTimeOffset.MinValue;
+            return _parts;
+        }
+
+        private async Task CapabilitiesAsync(GateHold hold, LinkBinding link, Parts parts, CancellationToken ct)
+        {
+            if (_now() - _capabilitiesAt < CapabilitiesEvery || parts.Pacer.NotBefore(RequestClass.Request) > _now())
+            {
+                return;
+            }
+            var sender = new BoundSender(_serverUser, _tokens, _transport);
+            var answer = await sender.SendAsync(hold, link, HttpMethod.Get, "v1/capabilities", null, null, ct).ConfigureAwait(false);
+            parts.Pacer.Observe(RequestClass.Request, answer);
+            if (answer.Kind != AnswerKind.Ok)
+            {
+                return;
+            }
+            try
+            {
+                var root = JsonDocument.Parse(answer.Body).RootElement;
+                _scrobbleAllowed = root.TryGetProperty("scrobble", out var s) && s.ValueKind == JsonValueKind.Object
+                    && s.TryGetProperty("allowed", out var a) && a.ValueKind == JsonValueKind.True;
+                _capabilitiesAt = _now();
+            }
+            catch (JsonException)
+            {
+                // A malformed answer: read again next pass.
+            }
+        }
+
+        private static DateTimeOffset Min(DateTimeOffset a, DateTimeOffset b) => b < a ? b : a;
+    }
+}

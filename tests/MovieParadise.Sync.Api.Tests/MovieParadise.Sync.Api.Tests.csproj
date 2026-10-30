@@ -10,6 +10,9 @@
     <PackageReference Include="xunit.runner.visualstudio" PrivateAssets="all" />
   </ItemGroup>
   <ItemGroup>
+    <Compile Include="../Shared/FakeHandler.cs" Link="Shared/FakeHandler.cs" />
+  </ItemGroup>
+  <ItemGroup>
     <ProjectReference Include="../../src/MovieParadise.Sync.Api/MovieParadise.Sync.Api.csproj" />
   </ItemGroup>
 </Project>
