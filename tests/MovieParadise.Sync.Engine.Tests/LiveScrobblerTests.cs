@@ -106,6 +106,43 @@ public class LiveScrobblerTests : IDisposable
         Assert.Equal(25_000, JsonDocument.Parse(_h.Seen[2].Body).RootElement.GetProperty("positionMs").GetInt64()); // 10 s was within 15 s of 5 s
     }
 
+    // r101 #2: a live event carries timing the API accepts: absolute within 24 h (the position clamped into the runtime),
+    // a percentage beyond it, nothing without a positive duration.
+    [Fact]
+    public async Task LiveTimingIsAlwaysAShapeTheApiAccepts()
+    {
+        Setup();
+        Fire(Event(PlaybackEventKind.Started, "s1", 0));
+        _now = T0.AddSeconds(20);
+        var e = Event(PlaybackEventKind.Progress, "s1", 85_500_000);
+        e.DurationMs = 90_000_000; // runtime metadata over 24 h
+        Fire(e);
+        _now = T0.AddSeconds(40);
+        var past = Event(PlaybackEventKind.Progress, "s1", 2_401_000); // a little past the runtime
+        Fire(past);
+        _now = T0.AddSeconds(60);
+        var none = Event(PlaybackEventKind.Progress, "s1", 60_000);
+        none.DurationMs = null;
+        Fire(none);
+        _now = T0.AddSeconds(80);
+        var shy = Event(PlaybackEventKind.Progress, "s1", 80_999_700); // 89.9997% of an over-24 h runtime
+        shy.DurationMs = 90_000_000;
+        Fire(shy);
+        for (var i = 0; i < 5; i++)
+        {
+            _h.Then(HttpStatusCode.Accepted, "{}");
+        }
+        Assert.Equal(5, await Drain());
+        JsonElement Body(int i) => JsonDocument.Parse(_h.Seen[i].Body).RootElement;
+        Assert.Equal((0L, 2_400_000L), (Body(0).GetProperty("positionMs").GetInt64(), Body(0).GetProperty("durationMs").GetInt64()));
+        Assert.False(Body(1).TryGetProperty("positionMs", out _));
+        Assert.False(Body(1).TryGetProperty("durationMs", out _));
+        Assert.Equal(95.0, Body(1).GetProperty("progress").GetDouble());
+        Assert.Equal((2_400_000L, 2_400_000L), (Body(2).GetProperty("positionMs").GetInt64(), Body(2).GetProperty("durationMs").GetInt64()));
+        Assert.False(Body(3).TryGetProperty("positionMs", out _) || Body(3).TryGetProperty("durationMs", out _) || Body(3).TryGetProperty("progress", out _));
+        Assert.Equal(89.999, Body(4).GetProperty("progress").GetDouble()); // below the API's 90%, as the play is
+    }
+
     [Fact]
     public async Task AQueuedEventIsDroppedAfterARelinkToAnotherAccount()
     {

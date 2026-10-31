@@ -82,13 +82,13 @@ public class OutboundTests : IDisposable
 
     private static ServerItemView Movie(string id = "m1", long tmdb = 550) => new() { ItemId = id, Kind = ServerItemKind.Movie, Ids = new ProviderIds(tmdb: tmdb) };
 
-    private void Play(ServerItemView item, string session, bool complete, long pos = 2_350_000, DateTimeOffset? at = null)
+    private void Play(ServerItemView item, string session, bool complete, long pos = 2_350_000, DateTimeOffset? at = null, long? duration = 2_400_000)
     {
         foreach (var kind in new[] { PlaybackEventKind.Started, PlaybackEventKind.Stopped })
         {
             _intake.OnPlayback(new PlaybackEvent
             {
-                Kind = kind, UserId = "u1", ItemId = item.ItemId, PlaySessionId = session, PositionMs = pos, DurationMs = 2_400_000,
+                Kind = kind, UserId = "u1", ItemId = item.ItemId, PlaySessionId = session, PositionMs = pos, DurationMs = duration,
                 PlayedToCompletion = complete, At = at ?? _now, Item = item,
             });
         }
@@ -103,10 +103,10 @@ public class OutboundTests : IDisposable
         return await _planner.PlanAsync(hold, _link, CancellationToken.None);
     }
 
-    private async Task<DateTimeOffset?> Run()
+    private async Task<DateTimeOffset?> Run(ServiceAvailability? availability = null)
     {
         using var hold = await _gate.EnterAsync("u1", CancellationToken.None);
-        return await _runner.RunAsync(hold, _link, CancellationToken.None);
+        return await _runner.RunAsync(hold, _link, CancellationToken.None, availability);
     }
 
     private T In<T>(Func<ISqlTransaction, T> f)
@@ -377,7 +377,7 @@ public class OutboundTests : IDisposable
         _host.Gate = TraktGate.Clear;
         await Plan();
         _h.Then(HttpStatusCode.Forbidden, "{\"error\":{\"code\":\"integration_released\"}}");
-        await Assert.ThrowsAsync<IntegrationReleasedException>(Run);
+        await Assert.ThrowsAsync<IntegrationReleasedException>(() => Run());
         Assert.Equal(Outbox.Pending, Assert.Single(In(tx => Outbox.Due(tx, A, _link.Generation, _now, 10))).State);
     }
 
@@ -862,5 +862,149 @@ public class OutboundTests : IDisposable
         Save(SaveReason.UpdateUserRating, new ServerUserData { Rating = 10, IsFavorite = true, Likes = true }); // thumbs-up, rating already 10
         Assert.NotEqual(numeric, In(tx => ObservedFields.TickOf(tx, "u1", "m1", "rating")));
         Assert.Equal(PlayedProvenance.NonExportable, In(tx => ObservedFields.Get(tx, "u1", "m1", "rating")).Provenance);
+    }
+
+    // ---- r101 #1: a switched-off service is a pause, never a refusal ------------------------------------------------
+
+    private const string NoEndpoint = "{\"error\":{\"code\":\"not_found\",\"message\":\"no such endpoint\"}}";
+
+    private static HttpResponseMessage Answer(HttpStatusCode status, string json, params (string, string)[] headers)
+    {
+        var r = new HttpResponseMessage(status) { Content = new StringContent(json, Encoding.UTF8, "application/json") };
+        foreach (var (k, v) in headers)
+        {
+            r.Headers.TryAddWithoutValidation(k, v);
+        }
+        return r;
+    }
+
+    [Fact]
+    public async Task ASwitchedOffServiceHoldsItsWorkAndItGoesUnchangedWhenBack()
+    {
+        Setup(MovieTitle(5, 550), MovieTitle(6, 551));
+        Play(Movie(), "s1", complete: true); // Free: a history write
+        _premium = true;
+        _now = T0.AddMinutes(1);
+        Play(Movie("m2", 551), "s2", complete: true); // Premium: a scrobble stop
+        await Plan();
+        // Pass 1: the write's answer is lost (its outcome unknown); the switch goes off before the stop is sent.
+        _h.Then(r => r.RequestUri!.AbsolutePath == "/v1/sync/history" ? throw new HttpRequestException("connection reset") : Answer(HttpStatusCode.NotFound, NoEndpoint))
+          .Then(r => r.RequestUri!.AbsolutePath == "/v1/sync/history" ? throw new HttpRequestException("connection reset") : Answer(HttpStatusCode.NotFound, NoEndpoint));
+        await Run();
+        // Pass 2: both retries meet the missing endpoints.
+        _now = T0.AddHours(1);
+        _h.Then(HttpStatusCode.NotFound, NoEndpoint).Then(HttpStatusCode.NotFound, NoEndpoint);
+        await Run();
+        Assert.Equal(4, _h.Seen.Count);
+        var pending = In(tx => Outbox.PendingOf(tx, A, _link.Generation));
+        Assert.Equal(2, pending.Count);
+        Assert.True(pending.Single(e => e.Kind != "scrobble").Unknown); // the lost answer's doubt survives the 404s
+        Assert.False(pending.Single(e => e.Kind == "scrobble").Unknown);
+        Assert.All(new[] { "s1", "s2" }, s => Assert.NotEqual(CompletionState.Review, In(tx => Plays.Get(tx, A, s))!.State));
+        // Pass 3: the capabilities say writes are off: nothing is sent, and the next look is the capability check.
+        _now = T0.AddHours(3);
+        var recheck = _now.AddMinutes(5);
+        Assert.Equal(recheck, await Run(new ServiceAvailability(writes: false, scrobble: false, recheck)));
+        Assert.Equal(4, _h.Seen.Count);
+        // Pass 4: back on: both go with the bodies and keys of their first attempts.
+        _now = T0.AddHours(4);
+        _h.Then(r => r.RequestUri!.AbsolutePath == "/v1/sync/history" ? Answer(HttpStatusCode.OK, Items(Item(0, "ok")))
+                : Answer(HttpStatusCode.Accepted, "{}", ("X-MP-Event-Processed", "true")))
+          .Then(r => r.RequestUri!.AbsolutePath == "/v1/sync/history" ? Answer(HttpStatusCode.OK, Items(Item(0, "ok")))
+                : Answer(HttpStatusCode.Accepted, "{}", ("X-MP-Event-Processed", "true")));
+        await Run(new ServiceAvailability(writes: true, scrobble: true, _now.AddHours(1)));
+        Assert.Equal(6, _h.Seen.Count);
+        foreach (var path in new[] { "/v1/sync/history", "/v1/scrobble" })
+        {
+            var sent = Enumerable.Range(0, 6).Select(Sent).Where(x => x.Path == path).ToList();
+            Assert.Equal(3, sent.Count);
+            Assert.Single(sent.Select(x => x.Key).Distinct());
+            Assert.Single(Enumerable.Range(0, 6).Where(i => Sent(i).Path == path).Select(i => _h.Seen[i].Body).Distinct());
+        }
+        Assert.Empty(In(tx => Outbox.PendingOf(tx, A, _link.Generation)));
+        Assert.All(new[] { "s1", "s2" }, s => Assert.Equal(CompletionState.Processed, In(tx => Plays.Get(tx, A, s))!.State));
+    }
+
+    [Fact]
+    public async Task HeldStopsNeverTakeTheRunsSlotsAndWaitForTheCapabilityCheck()
+    {
+        Setup(MovieTitle(5, 550), MovieTitle(6, 551));
+        _premium = true;
+        for (var i = 0; i < 25; i++)
+        {
+            _now = T0.AddMinutes(11 * i); // beyond the API's dedupe interval: 25 plays
+            Play(Movie(), "s" + i, complete: true);
+        }
+        _premium = false;
+        _now = T0.AddMinutes(11 * 25);
+        Play(Movie("m2", 551), "h1", complete: true);
+        await Plan();
+        Assert.Equal(25, In(tx => Outbox.PendingOf(tx, A, _link.Generation)).Count(e => e.Kind == "scrobble"));
+        var recheck = _now.AddMinutes(5);
+        _h.Then(HttpStatusCode.OK, Items(Item(0, "ok")));
+        var next = await Run(new ServiceAvailability(writes: true, scrobble: false, recheck));
+        Assert.Equal(new[] { "/v1/sync/history" }, Enumerable.Range(0, _h.Seen.Count).Select(i => Sent(i).Path));
+        Assert.Equal(recheck, next);
+        Assert.Equal(25, In(tx => Outbox.PendingOf(tx, A, _link.Generation)).Count(e => e.Kind == "scrobble"));
+    }
+
+    // ---- r102: a stop keeps intake's watch verdict whatever timing the wire can carry --------------------------------
+
+    /// <summary>The API's rules for a stop (scrobble_api.go validateScrobbleEventShape + scrobbleStopCompleted).</summary>
+    private static (bool Valid, bool Watch) Backend(JsonElement b)
+    {
+        var hasPos = b.TryGetProperty("positionMs", out var p);
+        var hasDur = b.TryGetProperty("durationMs", out var d);
+        var valid = hasPos == hasDur && (!hasPos || (d.GetInt64() > 0 && d.GetInt64() <= 86_400_000 && p.GetInt64() >= 0 && p.GetInt64() <= d.GetInt64()));
+        if (b.TryGetProperty("progress", out var pr) && (pr.GetDouble() < 0 || pr.GetDouble() > 100))
+        {
+            valid = false;
+        }
+        var watch = b.TryGetProperty("completed", out var c) && c.GetBoolean()
+            || (hasPos && hasDur && (double)p.GetInt64() / d.GetInt64() >= 0.9)
+            || (b.TryGetProperty("progress", out var q) && q.GetDouble() / 100 >= 0.9);
+        return (valid, watch);
+    }
+
+    [Theory]
+    [InlineData(90_000_000L, 85_500_000L, true)]  // over 24 h, 95%
+    [InlineData(90_000_000L, 76_500_000L, false)] // over 24 h, 85%
+    [InlineData(90_000_000L, 80_999_700L, false)] // over 24 h, 89.9997%: never rounded up to 90
+    [InlineData(5_400_000L, 5_130_000L, true)]    // 95%
+    [InlineData(5_400_000L, 4_590_000L, false)]   // 85%
+    [InlineData(5_400_000L, 4_860_000L, true)]    // exactly 90%
+    [InlineData(5_400_000L, 5_401_000L, true)]    // a position a little past the runtime
+    public async Task AStopAssertsIntakesWatchVerdictWhateverTheTimingCarries(long duration, long position, bool watch)
+    {
+        Setup(MovieTitle(5, 550));
+        _premium = true;
+        Play(Movie(), "s1", complete: false, pos: position, duration: duration);
+        await Plan();
+        _h.Then(HttpStatusCode.Accepted, "{}", ("X-MP-Event-Processed", "true"));
+        await Run();
+        var body = Sent(0).Body;
+        Assert.Equal("/v1/scrobble", Sent(0).Path);
+        var action = In(tx => Actions.Get(tx, A, Plays.Get(tx, A, "s1")!.ActionId!))!;
+        Assert.Equal(watch, action.Watch);
+        Assert.Equal(action.Watch, body.GetProperty("completed").GetBoolean());
+        Assert.Equal((true, watch), Backend(body));
+        Assert.Equal(duration <= 86_400_000, body.TryGetProperty("durationMs", out _));
+        Assert.Equal(duration > 86_400_000, body.TryGetProperty("progress", out _));
+    }
+
+    [Fact]
+    public async Task AStopWithoutADurationCarriesItsCompletionAndNoTiming()
+    {
+        Setup(MovieTitle(5, 550));
+        _premium = true;
+        Play(Movie(), "s1", complete: true, pos: 0, duration: null);
+        await Plan();
+        _h.Then(HttpStatusCode.Accepted, "{}", ("X-MP-Event-Processed", "true"));
+        await Run();
+        var body = Sent(0).Body;
+        Assert.True(body.GetProperty("completed").GetBoolean());
+        Assert.False(body.TryGetProperty("positionMs", out _));
+        Assert.False(body.TryGetProperty("durationMs", out _));
+        Assert.Equal((true, true), Backend(body));
     }
 }

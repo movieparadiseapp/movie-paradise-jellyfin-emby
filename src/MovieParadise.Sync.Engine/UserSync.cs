@@ -19,6 +19,12 @@ namespace MovieParadise.Sync.Engine
         public static readonly TimeSpan FeedEvery = TimeSpan.FromMinutes(5);
         public static readonly TimeSpan CapabilitiesEvery = TimeSpan.FromHours(1);
 
+        /// <summary>While the API has a service switched off, its capabilities are read this often (and never sooner than
+        /// <see cref="CapabilitiesRetry"/> after a failed read), so held work resumes soon after the switch is back.</summary>
+        public static readonly TimeSpan CapabilitiesWhileOff = TimeSpan.FromMinutes(5);
+
+        public static readonly TimeSpan CapabilitiesRetry = TimeSpan.FromMinutes(1);
+
         private readonly ISqlDatabase _db;
         private readonly string _serverUser;
         private readonly PlatformTransport _transport;
@@ -34,6 +40,9 @@ namespace MovieParadise.Sync.Engine
         private readonly Random _jitter = new Random();
         private Parts? _parts;
         private volatile bool _scrobbleAllowed;
+        // Until a capability answer says otherwise, both services are taken to be on (as before they were read).
+        private volatile bool _writesAvailable = true;
+        private volatile bool _scrobbleAvailable = true;
         private DateTimeOffset _capabilitiesAt = DateTimeOffset.MinValue;
 
         private sealed class Parts
@@ -76,8 +85,15 @@ namespace MovieParadise.Sync.Engine
         /// </summary>
         public Task RecoverTokensAsync(CancellationToken ct) => _tokens.RecoverAsync(ct);
 
-        /// <summary>Queues a live playback event (from the host's thread).</summary>
-        public void Live(PlaybackEvent e) => _parts?.Live.Enqueue(e);
+        /// <summary>Queues a live playback event (from the host's thread); none while the API has scrobbling switched off:
+        /// live events are of the moment, so one seen during the pause never goes later (r104).</summary>
+        public void Live(PlaybackEvent e)
+        {
+            if (_writesAvailable && _scrobbleAvailable)
+            {
+                _parts?.Live.Enqueue(e);
+            }
+        }
 
         /// <summary>One pass; returns when the next should run (null: not linked, wait for a link).</summary>
         public async Task<DateTimeOffset?> RunOnceAsync(CancellationToken ct)
@@ -128,7 +144,7 @@ namespace MovieParadise.Sync.Engine
                         {
                             next = Min(next, planned.Value);
                         }
-                        var due = await parts.Runner.RunAsync(hold, link, ct).ConfigureAwait(false);
+                        var due = await parts.Runner.RunAsync(hold, link, ct, Availability(parts)).ConfigureAwait(false);
                         if (due != null)
                         {
                             next = Min(next, due.Value);
@@ -143,13 +159,13 @@ namespace MovieParadise.Sync.Engine
                             next = Min(next, applied.Value);
                         }
                     }
-                    if (reporting)
+                    if (reporting && _scrobbleAvailable && _writesAvailable)
                     {
                         await parts.Live.DrainAsync(hold, ct).ConfigureAwait(false);
                     }
                     else
                     {
-                        parts.Live.Discard();
+                        parts.Live.Discard(); // live events are of the moment: never kept for later
                     }
                     // Never sooner than a second from now: a pass that found nothing sendable never spins.
                     return next < _now().AddSeconds(1) ? _now().AddSeconds(1) : next;
@@ -201,9 +217,24 @@ namespace MovieParadise.Sync.Engine
             return _parts;
         }
 
+        private TimeSpan CapabilitiesInterval => _writesAvailable && _scrobbleAvailable ? CapabilitiesEvery : CapabilitiesWhileOff;
+
+        /// <summary>The services as last read, and the next capability check: always in the future, also after a failed read.</summary>
+        private ServiceAvailability Availability(Parts parts)
+        {
+            var at = _capabilitiesAt == DateTimeOffset.MinValue ? _now() : _capabilitiesAt + CapabilitiesInterval;
+            var paced = parts.Pacer.NotBefore(RequestClass.Request);
+            if (paced > at)
+            {
+                at = paced;
+            }
+            var soonest = _now() + CapabilitiesRetry;
+            return new ServiceAvailability(_writesAvailable, _scrobbleAvailable, at < soonest ? soonest : at);
+        }
+
         private async Task CapabilitiesAsync(GateHold hold, LinkBinding link, Parts parts, CancellationToken ct)
         {
-            if (_now() - _capabilitiesAt < CapabilitiesEvery || parts.Pacer.NotBefore(RequestClass.Request) > _now())
+            if (_now() - _capabilitiesAt < CapabilitiesInterval || parts.Pacer.NotBefore(RequestClass.Request) > _now())
             {
                 return;
             }
@@ -219,6 +250,9 @@ namespace MovieParadise.Sync.Engine
                 var root = JsonDocument.Parse(answer.Body).RootElement;
                 _scrobbleAllowed = root.TryGetProperty("scrobble", out var s) && s.ValueKind == JsonValueKind.Object
                     && s.TryGetProperty("allowed", out var a) && a.ValueKind == JsonValueKind.True;
+                // A service the answer names as not available is switched off (a rollback): its work waits (r101 #1).
+                _writesAvailable = !Off(root, "writes");
+                _scrobbleAvailable = !Off(root, "scrobble");
                 _capabilitiesAt = _now();
             }
             catch (JsonException)
@@ -226,6 +260,10 @@ namespace MovieParadise.Sync.Engine
                 // A malformed answer: read again next pass.
             }
         }
+
+        private static bool Off(JsonElement root, string service) =>
+            root.TryGetProperty(service, out var v) && v.ValueKind == JsonValueKind.Object
+            && v.TryGetProperty("available", out var a) && a.ValueKind == JsonValueKind.False;
 
         private static DateTimeOffset Min(DateTimeOffset a, DateTimeOffset b) => b < a ? b : a;
     }

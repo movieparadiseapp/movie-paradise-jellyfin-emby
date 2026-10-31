@@ -71,6 +71,18 @@ public class TransportTests
         Assert.Equal("key-1", req.Headers.GetValues("Idempotency-Key").Single());
         Assert.Equal("{}", body);
     }
+
+    // r101 #1: the platform answers an endpoint whose service is switched off with 404 not_found ("no such endpoint"):
+    // nothing ran, so it is the identical request later, never a refusal. A documented 404 keeps its own code.
+    [Fact]
+    public void ASwitchedOffEndpointIsRetryableAndATitleThatDoesNotExistIsNot()
+    {
+        static ApiAnswer Of(int status, string json) => PlatformTransport.Classify(status, new RateHeaders(), Encoding.UTF8.GetBytes(json));
+        Assert.Equal((AnswerKind.Retryable, "not_found"),
+            (Of(404, "{\"error\":{\"code\":\"not_found\",\"message\":\"no such endpoint\"}}").Kind, Of(404, "{\"error\":{\"code\":\"not_found\"}}").ErrorCode));
+        Assert.Equal(AnswerKind.Refused, Of(404, "{\"error\":{\"code\":\"title_not_found\",\"message\":\"x\"}}").Kind);
+        Assert.Equal(AnswerKind.Refused, Of(404, "not json").Kind);
+    }
 }
 
 public class TokenCoordinatorTests

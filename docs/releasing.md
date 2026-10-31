@@ -3,12 +3,13 @@
 ## Inputs only the owner has
 - **P-10, the production OAuth clients:** one per host, on production (the backend's docs/platform/release-7.0.0.md,
   section 6, and operations.md "Registering apps"):
-  1. create it: `docker compose --profile tools run --rm oauth-apps create --name "Movie Paradise for Jellyfin" --type public
-     --grant device --grant refresh --scope library:read --scope library:write --scope scrobble:write --resource api`
-     (and "Movie Paradise for Emby");
+  1. create it, verified from the start (only a verified app may carry the name Movie Paradise, so a create without
+     `--verified` is refused): `docker compose --profile tools run --rm oauth-apps create --name "Movie Paradise for Jellyfin"
+     --type public --grant device --grant refresh --scope library:read --scope library:write --scope scrobble:write
+     --resource api --verified` (and "Movie Paradise for Emby");
   2. mark it for its server BEFORE anyone connects with it (the mark cannot change afterwards):
      `oauth-apps media-server <app> jellyfin` (or `emby`); only a client marked this way can claim a server for an account;
-  3. verify it: `oauth-apps verify <app>`.
+  3. check it: `oauth-apps show <app>` prints `"verified": true` and `"mediaServerProvider": "jellyfin"` (or `"emby"`).
   Each build bakes its client id (`MovieParadiseClientId`); without one, linking stays off.
 - **P-11, hosting:** where the files are served (https), the repository name and the license.
 

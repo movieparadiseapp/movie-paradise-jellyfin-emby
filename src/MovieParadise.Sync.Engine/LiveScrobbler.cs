@@ -172,15 +172,11 @@ namespace MovieParadise.Sync.Engine
                 ["occurredAt"] = e.At.ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ss.fffZ", CultureInfo.InvariantCulture),
                 ["playerId"] = _playerId,
                 ["sessionId"] = e.PlaySessionId,
-                ["positionMs"] = e.PositionMs,
                 ["target"] = target.EpisodeRef == null
                     ? new Dictionary<string, object?> { ["movieRef"] = target.Ref }
                     : new Dictionary<string, object?> { ["showRef"] = target.Ref, ["episodeRef"] = target.EpisodeRef },
             };
-            if (e.DurationMs != null)
-            {
-                body["durationMs"] = e.DurationMs;
-            }
+            ScrobbleTiming.Write(body, e.PositionMs, e.DurationMs);
             return Encoding.UTF8.GetBytes(JsonSerializer.Serialize(body));
         }
     }

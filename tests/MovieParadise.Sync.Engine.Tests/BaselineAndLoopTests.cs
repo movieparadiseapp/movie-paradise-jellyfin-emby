@@ -1,5 +1,6 @@
 using System.Net;
 using System.Net.Http;
+using System.Text;
 using System.Text.Json;
 using MovieParadise.Sync.Api;
 using MovieParadise.Sync.Core;
@@ -114,5 +115,139 @@ public class BaselineAndLoopTests : IDisposable
         }
         Assert.Null(await sync.RunOnceAsync(CancellationToken.None));
         Assert.Equal(3, h.Seen.Count);
+    }
+
+    // r101 #1 + r103: while the API has writes switched off, the pass holds the watch, reads the capabilities again every
+    // few minutes, and a failed read never makes the next look overdue (no one-second passes); writes back on: it goes.
+    [Fact]
+    public async Task ASwitchedOffWriteServicePausesThePassAndAFailedRecheckNeverSpins()
+    {
+        Setup();
+        var now = T0;
+        string? caps = "{\"features\":{},\"writes\":{\"available\":false,\"allowed\":false},\"scrobble\":{\"available\":false,\"allowed\":false}}";
+        var fed = false;
+        HttpResponseMessage Respond(HttpRequestMessage r)
+        {
+            var (status, json) = r.RequestUri!.AbsolutePath switch
+            {
+                "/v1/capabilities" => caps == null ? (HttpStatusCode.InternalServerError, "boom") : (HttpStatusCode.OK, caps),
+                "/v1/sync/changes" => (HttpStatusCode.OK, fed
+                    ? "{\"items\":[],\"next_cursor\":\"c1\",\"caught_up\":true}"
+                    : "{\"items\":[{\"seq\":1,\"entity\":\"title\",\"op\":\"upsert\",\"media_id\":5,\"media\":{\"type\":\"movie\",\"ids\":{\"mp\":5,\"tmdb\":550,\"imdb\":null,\"tvdb\":null}},\"state\":{}}],\"next_cursor\":\"c1\",\"caught_up\":true}"),
+                "/v1/sync/history" => (HttpStatusCode.OK, "{\"items\":[{\"index\":0,\"status\":\"ok\"}],\"complete\":true}"),
+                _ => throw new InvalidOperationException("unexpected " + r.RequestUri),
+            };
+            if (r.RequestUri.AbsolutePath == "/v1/sync/changes")
+            {
+                fed = true;
+            }
+            return new HttpResponseMessage(status) { Content = new StringContent(json, Encoding.UTF8, "application/json") };
+        }
+        var h = new FakeHandler();
+        for (var i = 0; i < 40; i++)
+        {
+            h.Then(Respond);
+        }
+        var transport = new PlatformTransport(new HttpClient(h), new Uri("https://developer-api.example/"), "test/1.0");
+        var sync = new UserSync(_db, "u1", transport, "c", "https://developer-api.example", _host, new LinkGate(), "jellyfin-test", () => new SyncSwitches(), () => now);
+        var intake = new Intake(_db, _host, _ => sync.ScrobbleAllowed);
+        foreach (var kind in new[] { PlaybackEventKind.Started, PlaybackEventKind.Stopped })
+        {
+            intake.OnPlayback(new PlaybackEvent
+            {
+                Kind = kind, UserId = "u1", ItemId = "m1", PlaySessionId = "s1", PositionMs = 2_390_000, DurationMs = 2_400_000, PlayedToCompletion = true,
+                At = T0, Item = Movie("m1", 550, null),
+            });
+        }
+        string[] Posts() => h.Seen.Where(x => x.Request.Method == HttpMethod.Post).Select(x => x.Request.RequestUri!.AbsolutePath).ToArray();
+
+        var next = await sync.RunOnceAsync(CancellationToken.None);
+        Assert.Empty(Posts()); // writes are off: the watch waits
+        Assert.Equal(CompletionState.Attempted, In(tx => Plays.Get(tx, A, "s1"))!.State); // frozen into its request, not sent
+        Assert.True(next >= T0.AddMinutes(1) && next <= T0.AddMinutes(5), $"next {next}");
+
+        // The next read fails (a 500): still nothing sent, and the next look is in the future, not the overdue old check.
+        now = T0.AddMinutes(30);
+        caps = null;
+        next = await sync.RunOnceAsync(CancellationToken.None);
+        Assert.Empty(Posts());
+        Assert.True(next >= now.AddMinutes(1), $"next {next}, now {now}");
+
+        // Writes are back: the watch goes.
+        now = T0.AddMinutes(40);
+        caps = "{\"features\":{},\"writes\":{\"available\":true,\"allowed\":true},\"scrobble\":{\"available\":true,\"allowed\":false}}";
+        await sync.RunOnceAsync(CancellationToken.None);
+        Assert.Equal(new[] { "/v1/sync/history" }, Posts());
+        Assert.Equal(CompletionState.Processed, In(tx => Plays.Get(tx, A, "s1"))!.State);
+    }
+
+    // r104 #2: a live event seen while the API has scrobbling off never goes later, even when the next pass finds it back.
+    [Fact]
+    public async Task LiveEventsSeenWhileScrobblingIsOffNeverGoLater()
+    {
+        Setup();
+        var now = T0;
+        var on = "{\"features\":{},\"writes\":{\"available\":true,\"allowed\":true},\"scrobble\":{\"available\":true,\"allowed\":true}}";
+        var caps = on;
+        var fed = false;
+        HttpResponseMessage Respond(HttpRequestMessage r)
+        {
+            var (status, json) = r.RequestUri!.AbsolutePath switch
+            {
+                "/v1/capabilities" => (HttpStatusCode.OK, caps),
+                "/v1/sync/changes" => (HttpStatusCode.OK, fed
+                    ? "{\"items\":[],\"next_cursor\":\"c1\",\"caught_up\":true}"
+                    : "{\"items\":[{\"seq\":1,\"entity\":\"title\",\"op\":\"upsert\",\"media_id\":5,\"media\":{\"type\":\"movie\",\"ids\":{\"mp\":5,\"tmdb\":550,\"imdb\":null,\"tvdb\":null}},\"state\":{}}],\"next_cursor\":\"c1\",\"caught_up\":true}"),
+                "/v1/scrobble" => (HttpStatusCode.Accepted, "{}"),
+                _ => throw new InvalidOperationException("unexpected " + r.RequestUri),
+            };
+            if (r.RequestUri.AbsolutePath == "/v1/sync/changes")
+            {
+                fed = true;
+            }
+            return new HttpResponseMessage(status) { Content = new StringContent(json, Encoding.UTF8, "application/json") };
+        }
+        var h = new FakeHandler();
+        for (var i = 0; i < 40; i++)
+        {
+            h.Then(Respond);
+        }
+        var transport = new PlatformTransport(new HttpClient(h), new Uri("https://developer-api.example/"), "test/1.0");
+        var sync = new UserSync(_db, "u1", transport, "c", "https://developer-api.example", _host, new LinkGate(), "jellyfin-test", () => new SyncSwitches(), () => now);
+        var intake = new Intake(_db, _host, _ => sync.ScrobbleAllowed);
+        PlaybackEvent Event(PlaybackEventKind kind, long pos) => new()
+        {
+            Kind = kind, UserId = "u1", ItemId = "m1", PlaySessionId = "s1", PositionMs = pos, DurationMs = 7_200_000, At = now, Item = Movie("m1", 550, null),
+        };
+        void Fire(PlaybackEvent e)
+        {
+            intake.OnPlayback(e);
+            sync.Live(e);
+        }
+        string[] Live() => h.Seen.Where(x => x.Request.RequestUri!.AbsolutePath == "/v1/scrobble")
+            .Select(x => JsonDocument.Parse(x.Body).RootElement.GetProperty("action").GetString()!).ToArray();
+
+        await sync.RunOnceAsync(CancellationToken.None); // capabilities (Premium, all on) and the replica
+        now = T0.AddSeconds(1);
+        Fire(Event(PlaybackEventKind.Started, 0));
+        now = T0.AddSeconds(2);
+        await sync.RunOnceAsync(CancellationToken.None);
+        Assert.Equal(new[] { "start" }, Live());
+
+        now = T0.AddMinutes(61); // the hourly capability read: scrobbling is off
+        caps = "{\"features\":{},\"writes\":{\"available\":true,\"allowed\":true},\"scrobble\":{\"available\":false,\"allowed\":false}}";
+        await sync.RunOnceAsync(CancellationToken.None);
+        now = T0.AddMinutes(62);
+        Fire(Event(PlaybackEventKind.Progress, 3_000_000)); // seen during the pause
+
+        now = T0.AddMinutes(68); // the next read (every 5 minutes while off): back on
+        caps = on;
+        await sync.RunOnceAsync(CancellationToken.None);
+        Assert.Equal(new[] { "start" }, Live());
+        now = T0.AddMinutes(69);
+        Fire(Event(PlaybackEventKind.Progress, 3_400_000)); // live again after it
+        now = T0.AddMinutes(70);
+        await sync.RunOnceAsync(CancellationToken.None);
+        Assert.Equal(new[] { "start", "progress" }, Live());
     }
 }

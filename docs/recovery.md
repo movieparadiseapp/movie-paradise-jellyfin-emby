@@ -24,6 +24,18 @@ server stopped (copy the file).
 
 What was already synced stays where it is, in Movie Paradise and on the server; nothing is undone.
 
+## When Movie Paradise switches a service off
+Movie Paradise can turn its write or live-scrobble service off for a while (its own rollback). The plugin then keeps
+everything it still owes exactly as it was, with the same request and the same key, and sends nothing for that
+service; it looks again every few minutes and carries on once the service is back. Nothing is refused or lost because of
+the pause. Live progress while scrobbling is off is not kept: it is of the moment.
+
+One limit comes from Movie Paradise itself: a finished play sent as a scrobble is accepted for the first time only
+within 24 hours of the moment it ended, and Movie Paradise keeps the record of an accepted stop for 24 hours. While that
+record lasts, a stop it had already processed is answered from its receipt and one it had admitted but not processed is
+recovered. A stop that waited longer than that, never accepted or with its record gone, is settled from Movie Paradise's
+own state instead; if that state cannot decide it, the play shows under "Items to look at".
+
 ## Relinking
 Reinstall the same or a newer plugin version (the journal is picked up), then link again from the plugin page. An account
 that still has a webhook for this server in Movie Paradise cannot link until that webhook is deleted.

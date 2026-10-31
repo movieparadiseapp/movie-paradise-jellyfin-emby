@@ -37,7 +37,7 @@ namespace MovieParadise.Sync.Api
     {
         /// <summary>2xx.</summary>
         Ok,
-        /// <summary>Not applied, or applied with a stored answer to replay: send the identical request again after RetryAfter (429, 409 in_progress, 503).</summary>
+        /// <summary>Not applied, or applied with a stored answer to replay: send the identical request again after RetryAfter (429, 409 in_progress, 503, and 404 not_found: an endpoint switched off).</summary>
         Retryable,
         /// <summary>The access token is no longer accepted (401): refresh once, then the same request.</summary>
         Unauthorized,
@@ -209,6 +209,11 @@ namespace MovieParadise.Sync.Api
                     return AnswerKind.ReplayExpired;
                 case 409 when code == "integration_busy":
                 case 429:
+                    return AnswerKind.Retryable;
+                case 404 when code == "not_found":
+                    // The platform's answer for an endpoint that is not registered (its service is switched off, a
+                    // rollback): nothing ran, so the identical request later is right. Every 404 the engine acts on
+                    // carries its own code (title_not_found).
                     return AnswerKind.Retryable;
             }
             if (status >= 500)

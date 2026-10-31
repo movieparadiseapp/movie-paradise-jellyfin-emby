@@ -243,16 +243,15 @@ namespace MovieParadise.Sync.Engine
                     ["occurredAt"] = stoppedAt.ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ss.fffZ", CultureInfo.InvariantCulture),
                     ["playerId"] = _playerId,
                     ["sessionId"] = session,
-                    ["positionMs"] = first.GetProperty("position_ms").GetInt64(),
-                    ["completed"] = first.GetProperty("completed").GetBoolean(),
+                    // Intake's watch verdict (completed, or stopped at 90% or more) is asserted, so a stop whose timing
+                    // cannot go on the wire (r102) stays the watch it was, and the 90% boundary is never decided twice.
+                    ["completed"] = first.GetProperty("completed").GetBoolean() || actions[0].Watch,
                     ["target"] = t.EpisodeRef == null
                         ? new Dictionary<string, object?> { ["movieRef"] = t.Ref }
                         : new Dictionary<string, object?> { ["showRef"] = t.Ref, ["episodeRef"] = t.EpisodeRef },
                 };
-                if (first.TryGetProperty("duration_ms", out var d) && d.ValueKind == JsonValueKind.Number)
-                {
-                    stop["durationMs"] = d.GetInt64();
-                }
+                ScrobbleTiming.Write(stop, first.GetProperty("position_ms").GetInt64(),
+                    first.TryGetProperty("duration_ms", out var d) && d.ValueKind == JsonValueKind.Number ? d.GetInt64() : (long?)null);
                 body = Encoding.UTF8.GetBytes(Json(stop));
                 path = "v1/scrobble";
                 cost = 0;

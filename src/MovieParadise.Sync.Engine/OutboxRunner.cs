@@ -19,6 +19,29 @@ namespace MovieParadise.Sync.Engine
     }
 
     /// <summary>
+    /// Which of the API's services the last capability answer said are on (r101 #1: a switched-off service is a rollback,
+    /// never a refusal of the work waiting for it), and when the next capability check is due (always in the future).
+    /// </summary>
+    public sealed class ServiceAvailability
+    {
+        public ServiceAvailability(bool writes, bool scrobble, DateTimeOffset recheckAt)
+        {
+            Writes = writes;
+            Scrobble = writes && scrobble;
+            RecheckAt = recheckAt;
+        }
+
+        public bool Writes { get; }
+
+        public bool Scrobble { get; }
+
+        public DateTimeOffset RecheckAt { get; }
+
+        /// <summary>Whether a request of this outbox kind may go: a scrobble stop needs scrobbling, everything else writes.</summary>
+        public bool Allows(string kind) => kind == "scrobble" ? Scrobble : Writes;
+    }
+
+    /// <summary>
     /// Sends the outbox (C4 design v4, step 6) under the user's link gate: each due request of the current generation,
     /// identical every time (body and key), paced by its class; its answer is recorded in ONE transaction before the
     /// gate is released. An item moves to final once (Actions.RecordItemOutcome), and only that first final answer
@@ -63,7 +86,10 @@ namespace MovieParadise.Sync.Engine
         }
 
         /// <summary>Sends what is due; returns when it should run again (null: nothing pending).</summary>
-        public async Task<DateTimeOffset?> RunAsync(GateHold hold, LinkBinding link, CancellationToken ct)
+        /// <param name="availability">The services the API has on (null: all). A request whose service is off is held as it
+        /// is (body, key, uncertainty), never counted against the run's slots, and looked at again at the next capability
+        /// check rather than at its own overdue retry time.</param>
+        public async Task<DateTimeOffset?> RunAsync(GateHold hold, LinkBinding link, CancellationToken ct, ServiceAvailability? availability = null)
         {
             hold.Require(_scope.ServerUser);
             // A send that never recorded its answer (the process stopped mid-send) may have run (J1a #3).
@@ -72,7 +98,8 @@ namespace MovieParadise.Sync.Engine
             In(ReconcilePlays);
             // The first requests that may actually go now, past any the pacing holds back (r39: a backlog of big writes
             // never starves a small one the day's balance still covers).
-            var eligible = In(tx => Outbox.PendingOf(tx, _scope, link.Generation)).Where(e => Eligible(e) <= _now()).Take(DuePerRun).ToList();
+            var eligible = In(tx => Outbox.PendingOf(tx, _scope, link.Generation))
+                .Where(e => availability == null || availability.Allows(e.Kind)).Where(e => Eligible(e) <= _now()).Take(DuePerRun).ToList();
             foreach (var entry in eligible)
             {
                 if (!TraktRules.SyncAllowed(_host.TraktState(_scope.ServerUser)))
@@ -136,10 +163,11 @@ namespace MovieParadise.Sync.Engine
                 });
             }
             // The earliest EFFECTIVE time (r38): each pending request's own retry time or its pacing deadline, whichever is later.
+            // A request held for a switched-off service waits for the next capability check instead.
             DateTimeOffset? next = null;
             foreach (var entry in In(tx => Outbox.PendingOf(tx, _scope, link.Generation)))
             {
-                next = Min(next, Eligible(entry));
+                next = Min(next, availability == null || availability.Allows(entry.Kind) ? Eligible(entry) : availability.RecheckAt);
             }
             return next;
         }
