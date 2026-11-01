@@ -170,8 +170,16 @@ namespace MovieParadise.Sync.Api
                 using (var doc = JsonDocument.Parse(body.Length == 0 ? Encoding.UTF8.GetBytes("{}") : body))
                 {
                     var root = doc.RootElement;
-                    if (root.ValueKind == JsonValueKind.Object && root.TryGetProperty("error", out var err))
+                    if (root.ValueKind == JsonValueKind.Object && root.TryGetProperty("code", out var pc) && pc.ValueKind == JsonValueKind.String)
                     {
+                        // RFC 9457 problem details: {"type", "title", "status", "detail", "code", "request_id"}. The
+                        // code is the contract; the HTTP status classifies, never the body's status or title.
+                        code = pc.GetString();
+                        message = root.TryGetProperty("detail", out var pd) && pd.ValueKind == JsonValueKind.String ? pd.GetString() : null;
+                    }
+                    else if (root.ValueKind == JsonValueKind.Object && root.TryGetProperty("error", out var err))
+                    {
+                        // The envelope before problem details (a platform rolled back) or OAuth's shape.
                         if (err.ValueKind == JsonValueKind.Object)
                         {
                             code = err.TryGetProperty("code", out var c) && c.ValueKind == JsonValueKind.String ? c.GetString() : null;

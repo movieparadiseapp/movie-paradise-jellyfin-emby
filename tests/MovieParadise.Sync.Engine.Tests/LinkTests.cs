@@ -134,7 +134,7 @@ public class LinkTests : IDisposable
     public async Task AWebhookConflictFailsAndReleasesTheTokens()
     {
         _h.Then(HttpStatusCode.OK, DeviceStart).Then(HttpStatusCode.OK, Tokens("1")).Then(HttpStatusCode.OK, Me(124, 9))
-          .Then(HttpStatusCode.Conflict, "{\"error\":{\"code\":\"integration_conflict\",\"message\":\"webhook\"}}");
+          .Then(HttpStatusCode.Conflict, Problems.Of("integration_conflict", "webhook"));
         await _links.StartAsync("u1", CancellationToken.None);
         await _links.PollOf("u1");
         Assert.Null(In(tx => SqlConnectionStore.Load(tx, "u1")));
@@ -242,7 +242,7 @@ public class LinkTests : IDisposable
         Assert.Equal((ConnectionState.Unlinked, ""), (conn.State, conn.RefreshToken));
         Assert.Equal(("old-acc", "unlinked"), Assert.Single(Obligations()) is var o ? (o.AccessToken, o.Reason) : default);
         // The access token died (401): the claim counts as released once the refresh token is revoked.
-        _h.Then(HttpStatusCode.Unauthorized, "{\"error\":{\"code\":\"invalid_token\"}}").Then(HttpStatusCode.OK, "{}");
+        _h.Then(HttpStatusCode.Unauthorized, Problems.Of("invalid_token")).Then(HttpStatusCode.OK, "{}");
         Assert.Null(await _links.WorkReleasesAsync("u1", CancellationToken.None));
         Assert.Empty(Obligations());
     }
@@ -252,7 +252,7 @@ public class LinkTests : IDisposable
     {
         Connected(77, 5);
         await _links.UnlinkAsync("u1", CancellationToken.None);
-        _h.Then(HttpStatusCode.ServiceUnavailable, "{\"error\":{\"code\":\"unavailable\"}}");
+        _h.Then(HttpStatusCode.ServiceUnavailable, Problems.Of("unavailable"));
         var next = await _links.WorkReleasesAsync("u1", CancellationToken.None);
         Assert.NotNull(next);
         Assert.False(Assert.Single(Obligations()).ClaimReleased);

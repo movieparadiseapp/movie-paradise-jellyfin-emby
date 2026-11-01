@@ -195,8 +195,8 @@ public class OutboundTests : IDisposable
         _premium = true;
         Play(Movie("m9", 900), "s1", complete: false, pos: 120_000);
         Play(Movie("m8", 800), "s2", complete: true);
-        _h.Then(HttpStatusCode.NotFound, "{\"error\":{\"code\":\"title_not_found\"}}").Then(HttpStatusCode.OK, "{\"status\":\"pending\"}", ("Retry-After", "5"))
-          .Then(HttpStatusCode.NotFound, "{\"error\":{\"code\":\"title_not_found\"}}").Then(HttpStatusCode.OK, "{\"status\":\"pending\"}", ("Retry-After", "5"));
+        _h.Then(HttpStatusCode.NotFound, Problems.Of("title_not_found")).Then(HttpStatusCode.OK, "{\"status\":\"pending\"}", ("Retry-After", "5"))
+          .Then(HttpStatusCode.NotFound, Problems.Of("title_not_found")).Then(HttpStatusCode.OK, "{\"status\":\"pending\"}", ("Retry-After", "5"));
         await Plan();
         var plays = In(tx => new[] { Plays.Get(tx, A, "s1")!, Plays.Get(tx, A, "s2")! });
         Assert.All(plays, p => Assert.Equal(CompletionRoute.History, p.Route));
@@ -334,7 +334,7 @@ public class OutboundTests : IDisposable
         _h.Then(HttpStatusCode.OK, "{\"items\":[" + Item(0, "unresolved", "episode_pending") + "],\"complete\":false}", ("Retry-After", "60"));
         await Run();
         _now = T0.AddDays(8);
-        _h.Then((HttpStatusCode)409, "{\"error\":{\"code\":\"idempotency_key_expired\"}}");
+        _h.Then((HttpStatusCode)409, Problems.Of("idempotency_key_expired"));
         await Run();
         Assert.Equal(CompletionState.Reconciling, In(tx => Plays.Get(tx, A, "s1"))!.State);
         Assert.Equal(Outbox.Review, Assert.Single(In(tx => Outbox.ForReview(tx, "u1", 10))).State);
@@ -376,7 +376,7 @@ public class OutboundTests : IDisposable
         Assert.Single(In(tx => Actions.Open(tx, A, 10)));
         _host.Gate = TraktGate.Clear;
         await Plan();
-        _h.Then(HttpStatusCode.Forbidden, "{\"error\":{\"code\":\"integration_released\"}}");
+        _h.Then(HttpStatusCode.Forbidden, Problems.Of("integration_released"));
         await Assert.ThrowsAsync<IntegrationReleasedException>(() => Run());
         Assert.Equal(Outbox.Pending, Assert.Single(In(tx => Outbox.Due(tx, A, _link.Generation, _now, 10))).State);
     }
@@ -568,7 +568,7 @@ public class OutboundTests : IDisposable
         _h.Then(HttpStatusCode.OK, Items(Item(0, "ok"), Item(1, "deferred", "quota_exceeded")), ("Retry-After", "60"));
         await Run();
         _now = T0.AddDays(8);
-        _h.Then((HttpStatusCode)409, "{\"error\":{\"code\":\"idempotency_key_expired\"}}");
+        _h.Then((HttpStatusCode)409, Problems.Of("idempotency_key_expired"));
         await Run();
         Assert.Equal(CompletionState.Reconciling, In(tx => Plays.Get(tx, A, "m"))!.State);
         // A covering replica shows episode 1's play only.
@@ -866,7 +866,7 @@ public class OutboundTests : IDisposable
 
     // ---- r101 #1: a switched-off service is a pause, never a refusal ------------------------------------------------
 
-    private const string NoEndpoint = "{\"error\":{\"code\":\"not_found\",\"message\":\"no such endpoint\"}}";
+    private static readonly string NoEndpoint = Problems.Of("not_found", "no such endpoint");
 
     private static HttpResponseMessage Answer(HttpStatusCode status, string json, params (string, string)[] headers)
     {

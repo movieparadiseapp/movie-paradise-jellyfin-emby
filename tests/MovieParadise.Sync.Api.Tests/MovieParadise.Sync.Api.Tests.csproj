@@ -11,6 +11,7 @@
   </ItemGroup>
   <ItemGroup>
     <Compile Include="../Shared/FakeHandler.cs" Link="Shared/FakeHandler.cs" />
+    <Compile Include="../Shared/Problems.cs" Link="Shared/Problems.cs" />
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="../../src/MovieParadise.Sync.Api/MovieParadise.Sync.Api.csproj" />

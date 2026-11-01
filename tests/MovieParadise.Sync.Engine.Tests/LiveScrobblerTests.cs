@@ -193,7 +193,7 @@ public class LiveScrobblerTests : IDisposable
     {
         Setup();
         Fire(Event(PlaybackEventKind.Started, "s1", 0));
-        _h.Then(HttpStatusCode.Forbidden, "{\"error\":{\"code\":\"premium_required\"}}");
+        _h.Then(HttpStatusCode.Forbidden, Problems.Of("premium_required"));
         Assert.Equal(0, await Drain());
         _now = T0.AddSeconds(30);
         Fire(Event(PlaybackEventKind.Progress, "s1", 30_000));

@@ -153,7 +153,7 @@ public class J1aTests : IDisposable
         Unwatch();
         await Plan();
         var removal = Removal();
-        _h.Then(HttpStatusCode.TooManyRequests, "{\"error\":{\"code\":\"rate_limited\"}}", ("Retry-After", "30"));
+        _h.Then(HttpStatusCode.TooManyRequests, Problems.Of("rate_limited"), ("Retry-After", "30"));
         await Run();
         _now = T0.AddMinutes(2);
         Play(Movie(), "s1");
@@ -564,7 +564,7 @@ public class J1aTests : IDisposable
         var removal = Removal();
         var arrived = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         var release = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-        _h.Then(HttpStatusCode.Unauthorized, "{\"error\":{\"code\":\"invalid_token\"}}")
+        _h.Then(HttpStatusCode.Unauthorized, Problems.Of("invalid_token"))
           .ThenAfter(arrived, release.Task, HttpStatusCode.OK, "{\"access_token\":\"a2\",\"expires_in\":900,\"refresh_token\":\"r2\",\"scope\":\"library:read library:write\"}");
         var run = Run();
         await arrived.Task;

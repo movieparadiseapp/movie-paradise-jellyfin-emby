@@ -29,6 +29,7 @@
     <Compile Include="../MovieParadise.Sync.Engine.Tests/OutboundTests.cs" Link="Linked/OutboundTests.cs" />
     <Compile Include="../MovieParadise.Sync.Engine.Tests/J1aTests.cs" Link="Linked/J1aTests.cs" />
     <Compile Include="../Shared/FakeHandler.cs" Link="Shared/FakeHandler.cs" />
+    <Compile Include="../Shared/Problems.cs" Link="Shared/Problems.cs" />
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="../../src/MovieParadise.Sync.EmbySqlite/MovieParadise.Sync.EmbySqlite.csproj" />

@@ -67,7 +67,7 @@ public class BoundSenderTests : IDisposable
     {
         Setup();
         var gen = Link(77);
-        _h.Then(HttpStatusCode.Unauthorized, "{\"error\":{\"code\":\"invalid_token\"}}").Then(HttpStatusCode.OK, Tokens).Then(HttpStatusCode.OK, Ok);
+        _h.Then(HttpStatusCode.Unauthorized, Problems.Of("invalid_token")).Then(HttpStatusCode.OK, Tokens).Then(HttpStatusCode.OK, Ok);
         using (var hold = await _gate.EnterAsync("u1", CancellationToken.None))
         {
             Assert.Equal(AnswerKind.Ok, (await Send(hold, new LinkBinding(77, gen))).Kind);
@@ -84,7 +84,7 @@ public class BoundSenderTests : IDisposable
     {
         Setup();
         var gen = Link(77);
-        _h.Then(HttpStatusCode.Unauthorized, "{\"error\":{\"code\":\"invalid_token\"}}").Then(HttpStatusCode.ServiceUnavailable, "{\"error\":\"temporarily_unavailable\"}");
+        _h.Then(HttpStatusCode.Unauthorized, Problems.Of("invalid_token")).Then(HttpStatusCode.ServiceUnavailable, "{\"error\":\"temporarily_unavailable\"}");
         using (var hold = await _gate.EnterAsync("u1", CancellationToken.None))
         {
             await Assert.ThrowsAsync<NeedsRelinkException>(() => Send(hold, new LinkBinding(77, gen)));
@@ -129,7 +129,7 @@ public class BoundSenderTests : IDisposable
         var release = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         if (pauseInTheRefresh)
         {
-            _h.Then(HttpStatusCode.Unauthorized, "{\"error\":{\"code\":\"invalid_token\"}}").ThenAfter(arrived, release.Task, HttpStatusCode.OK, Tokens).Then(HttpStatusCode.OK, Ok);
+            _h.Then(HttpStatusCode.Unauthorized, Problems.Of("invalid_token")).ThenAfter(arrived, release.Task, HttpStatusCode.OK, Tokens).Then(HttpStatusCode.OK, Ok);
         }
         else
         {

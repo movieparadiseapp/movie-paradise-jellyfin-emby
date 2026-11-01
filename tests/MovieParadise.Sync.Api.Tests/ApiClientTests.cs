@@ -32,14 +32,14 @@ public class TransportTests
     {
         var h = new FakeHandler()
             .Then(HttpStatusCode.OK, "{\"items\":[]}", ("X-RateLimit-Remaining", "41"), ("X-RateLimit-Reset", "3"), ("X-Items-Remaining", "1990"), ("X-Request-Id", "req_1"))
-            .Then((HttpStatusCode)429, "{\"error\":{\"code\":\"rate_limited\",\"message\":\"slow\"}}", ("Retry-After", "7"), ("X-RateLimit-Policy", "minute"))
-            .Then(HttpStatusCode.Conflict, "{\"error\":{\"code\":\"idempotency_key_expired\",\"message\":\"x\"}}")
-            .Then(HttpStatusCode.UnprocessableEntity, "{\"error\":{\"code\":\"occurred_at_out_of_range\",\"message\":\"x\"}}")
-            .Then(HttpStatusCode.UnprocessableEntity, "{\"error\":{\"code\":\"idempotency_mismatch\",\"message\":\"x\"}}")
-            .Then(HttpStatusCode.Unauthorized, "{\"error\":{\"code\":\"invalid_token\",\"message\":\"x\"}}")
-            .Then(HttpStatusCode.Forbidden, "{\"error\":{\"code\":\"integration_released\",\"message\":\"x\"}}")
+            .Then((HttpStatusCode)429, Problems.Of("rate_limited", "slow"), ("Retry-After", "7"), ("X-RateLimit-Policy", "minute"))
+            .Then(HttpStatusCode.Conflict, Problems.Of("idempotency_key_expired", "x"))
+            .Then(HttpStatusCode.UnprocessableEntity, Problems.Of("occurred_at_out_of_range", "x"))
+            .Then(HttpStatusCode.UnprocessableEntity, Problems.Of("idempotency_mismatch", "x"))
+            .Then(HttpStatusCode.Unauthorized, Problems.Of("invalid_token", "x"))
+            .Then(HttpStatusCode.Forbidden, Problems.Of("integration_released", "x"))
             .Then(HttpStatusCode.BadGateway, "<html>bad gateway</html>")
-            .Then(HttpStatusCode.ServiceUnavailable, "{\"error\":{\"code\":\"unavailable\",\"message\":\"x\"}}", ("Retry-After", "5"))
+            .Then(HttpStatusCode.ServiceUnavailable, Problems.Of("unavailable", "x"), ("Retry-After", "5"))
             .Then(HttpStatusCode.Accepted, "{\"status\":\"accepted\"}", ("X-MP-Event-Processed", "false"))
             .ThenThrow();
         var t = Transport(h);
@@ -79,9 +79,33 @@ public class TransportTests
     {
         static ApiAnswer Of(int status, string json) => PlatformTransport.Classify(status, new RateHeaders(), Encoding.UTF8.GetBytes(json));
         Assert.Equal((AnswerKind.Retryable, "not_found"),
-            (Of(404, "{\"error\":{\"code\":\"not_found\",\"message\":\"no such endpoint\"}}").Kind, Of(404, "{\"error\":{\"code\":\"not_found\"}}").ErrorCode));
-        Assert.Equal(AnswerKind.Refused, Of(404, "{\"error\":{\"code\":\"title_not_found\",\"message\":\"x\"}}").Kind);
+            (Of(404, Problems.Of("not_found", "no such endpoint")).Kind, Of(404, Problems.Of("not_found")).ErrorCode));
+        Assert.Equal(AnswerKind.Refused, Of(404, Problems.Of("title_not_found", "x")).Kind);
         Assert.Equal(AnswerKind.Refused, Of(404, "not json").Kind);
+    }
+
+    // Developer API 7.0.0 answers errors as RFC 9457 problem details; the envelope before them (a platform rolled back)
+    // and OAuth's string error still read. The HTTP status classifies, never the body's status or title.
+    [Fact]
+    public void ProblemDetailsLegacyEnvelopesAndOAuthErrorsAllClassifyByStatusAndCode()
+    {
+        static ApiAnswer Of(int status, string json) => PlatformTransport.Classify(status, new RateHeaders(), Encoding.UTF8.GetBytes(json));
+        var full = "{\"type\":\"" + Problems.TypeBase + "in_progress\",\"title\":\"Request in progress\",\"status\":409," +
+                   "\"detail\":\"still running\",\"code\":\"in_progress\",\"request_id\":\"req_1\",\"retry_hint\":{\"x\":1}}";
+        var a = Of(409, full);
+        Assert.Equal((AnswerKind.Retryable, "in_progress", "still running"), (a.Kind, a.ErrorCode, a.ErrorMessage));
+        Assert.Equal(AnswerKind.Retryable, Of(409, Problems.Legacy("in_progress", "x")).Kind);
+        Assert.Equal((AnswerKind.ReplayExpired, "idempotency_key_expired"),
+            (Of(409, Problems.Legacy("idempotency_key_expired")).Kind, Of(409, Problems.Legacy("idempotency_key_expired")).ErrorCode));
+        var oauth = Of(400, "{\"error\":\"invalid_grant\",\"error_description\":\"spent\"}");
+        Assert.Equal(("invalid_grant", "spent"), (oauth.ErrorCode, oauth.ErrorMessage));
+        // An unknown code is handled by its status; a body status that disagrees is ignored.
+        Assert.Equal((AnswerKind.Retryable, "brand_new_code"), (Of(429, Problems.Of("brand_new_code")).Kind, Of(429, Problems.Of("brand_new_code")).ErrorCode));
+        Assert.Equal(AnswerKind.Unauthorized,
+            Of(401, "{\"type\":\"" + Problems.TypeBase + "in_progress\",\"status\":409,\"code\":\"in_progress\"}").Kind);
+        // A problem whose code is not a string, an HTML 5xx from a proxy, an empty body: classified by status alone.
+        Assert.Null(Of(503, "{\"type\":\"about:blank\",\"code\":7}").ErrorCode);
+        Assert.Equal(Of(503, "").Kind, Of(503, "<html>bad gateway</html>").Kind);
     }
 }
 
@@ -272,7 +296,7 @@ public class PacerTests
         var p = new Pacer(() => T0, () => 1.0);
         p.Observe(RequestClass.Request, Answer(200, "{}", ("X-RateLimit-Remaining", "10"), ("X-RateLimit-Reset", "2")));
         Assert.Equal(DateTimeOffset.MinValue, p.NotBefore(RequestClass.Scrobble));
-        p.Observe(RequestClass.Scrobble, Answer(429, "{\"error\":{\"code\":\"rate_limited\",\"message\":\"x\"}}", ("Retry-After", "8"), ("X-RateLimit-Policy", "minute")));
+        p.Observe(RequestClass.Scrobble, Answer(429, Problems.Of("rate_limited", "x"), ("Retry-After", "8"), ("X-RateLimit-Policy", "minute")));
         foreach (var c in new[] { RequestClass.Request, RequestClass.FullRead, RequestClass.Write, RequestClass.Scrobble })
         {
             Assert.Equal(T0.AddSeconds(10), p.NotBefore(c)); // 8 s + 25 % jitter
@@ -286,7 +310,7 @@ public class PacerTests
     public void ExhaustedWriteItemsHoldOnlyWritesUntilTheNextUtcDay()
     {
         foreach (var answer in new[] { Answer(200, "{}", ("X-Items-Remaining", "0")),
-                                       Answer(429, "{\"error\":{\"code\":\"quota_exceeded\",\"message\":\"x\"}}", ("Retry-After", "60")) })
+                                       Answer(429, Problems.Of("quota_exceeded", "x"), ("Retry-After", "60")) })
         {
             var p = new Pacer(() => T0, () => 0.0);
             p.Observe(RequestClass.Write, answer);
@@ -303,7 +327,7 @@ public class PacerTests
     {
         // r25: a four-play watched/remove refused with two items left.
         var p = new Pacer(() => T0, () => 0.0);
-        p.Observe(RequestClass.Write, Answer(429, "{\"error\":{\"code\":\"quota_exceeded\",\"message\":\"x\"}}", ("Retry-After", "60"), ("X-Items-Remaining", "2")));
+        p.Observe(RequestClass.Write, Answer(429, Problems.Of("quota_exceeded", "x"), ("Retry-After", "60"), ("X-Items-Remaining", "2")));
         Assert.Equal(2, p.ItemsRemaining);
         Assert.Equal(DateTimeOffset.MinValue, p.NotBefore(RequestClass.Write));
         Assert.Equal(DateTimeOffset.MinValue, p.NotBeforeForItems(1));
@@ -318,7 +342,7 @@ public class PacerTests
         // r26: the clock passes midnight with no new response.
         var now = T0;
         var p = new Pacer(() => now, () => 0.0);
-        p.Observe(RequestClass.Write, Answer(429, "{\"error\":{\"code\":\"quota_exceeded\",\"message\":\"x\"}}", ("Retry-After", "60"), ("X-Items-Remaining", "2")));
+        p.Observe(RequestClass.Write, Answer(429, Problems.Of("quota_exceeded", "x"), ("Retry-After", "60"), ("X-Items-Remaining", "2")));
         Assert.Equal(NextDay, p.NotBeforeForItems(4));
         now = NextDay.AddMinutes(1);
         Assert.Null(p.ItemsRemaining);
@@ -346,7 +370,7 @@ public class PacerTests
     public void ExhaustedFullReadsHoldOnlyTraversalStarts()
     {
         var p = new Pacer(() => T0, () => 0.0);
-        p.Observe(RequestClass.FullRead, Answer(429, "{\"error\":{\"code\":\"quota_exceeded\",\"message\":\"x\"}}", ("Retry-After", "60"), ("X-RateLimit-Policy", "full_reads")));
+        p.Observe(RequestClass.FullRead, Answer(429, Problems.Of("quota_exceeded", "x"), ("Retry-After", "60"), ("X-RateLimit-Policy", "full_reads")));
         Assert.Equal(NextDay, p.NotBefore(RequestClass.FullRead));
         Assert.Equal(DateTimeOffset.MinValue, p.NotBefore(RequestClass.Write));
         Assert.Equal(DateTimeOffset.MinValue, p.NotBefore(RequestClass.Request));
@@ -393,13 +417,13 @@ public class OutboxAndOutcomeTests
     {
         Assert.Equal(Core.CompletionOutcome.Processed, CompletionOutcomes.FromScrobble(Answer(202, "{}", ("X-MP-Event-Processed", "true"))));
         Assert.Equal(Core.CompletionOutcome.AdmittedUnprocessed, CompletionOutcomes.FromScrobble(Answer(202, "{}", ("X-MP-Event-Processed", "false"))));
-        Assert.Equal(Core.CompletionOutcome.Retryable, CompletionOutcomes.FromScrobble(Answer(503, "{\"error\":{\"code\":\"unavailable\",\"message\":\"x\"}}")));
+        Assert.Equal(Core.CompletionOutcome.Retryable, CompletionOutcomes.FromScrobble(Answer(503, Problems.Of("unavailable", "x"))));
         Assert.Equal(Core.CompletionOutcome.LostAnswer, CompletionOutcomes.FromScrobble(Answer(502, "gateway")));
-        Assert.Equal(Core.CompletionOutcome.ReplayExpired, CompletionOutcomes.FromScrobble(Answer(422, "{\"error\":{\"code\":\"occurred_at_out_of_range\",\"message\":\"x\"}}")));
-        Assert.Equal(Core.CompletionOutcome.PremiumRequired, CompletionOutcomes.FromScrobble(Answer(403, "{\"error\":{\"code\":\"premium_required\",\"message\":\"x\"}}")));
-        Assert.Equal(Core.CompletionOutcome.Refused, CompletionOutcomes.FromScrobble(Answer(403, "{\"error\":{\"code\":\"integration_released\",\"message\":\"x\"}}")));
-        Assert.Equal(Core.CompletionOutcome.Refused, CompletionOutcomes.FromScrobble(Answer(422, "{\"error\":{\"code\":\"invalid_target\",\"message\":\"x\"}}")));
-        Assert.Equal(Core.CompletionOutcome.Retryable, CompletionOutcomes.FromScrobble(Answer(401, "{\"error\":{\"code\":\"invalid_token\",\"message\":\"x\"}}")));
+        Assert.Equal(Core.CompletionOutcome.ReplayExpired, CompletionOutcomes.FromScrobble(Answer(422, Problems.Of("occurred_at_out_of_range", "x"))));
+        Assert.Equal(Core.CompletionOutcome.PremiumRequired, CompletionOutcomes.FromScrobble(Answer(403, Problems.Of("premium_required", "x"))));
+        Assert.Equal(Core.CompletionOutcome.Refused, CompletionOutcomes.FromScrobble(Answer(403, Problems.Of("integration_released", "x"))));
+        Assert.Equal(Core.CompletionOutcome.Refused, CompletionOutcomes.FromScrobble(Answer(422, Problems.Of("invalid_target", "x"))));
+        Assert.Equal(Core.CompletionOutcome.Retryable, CompletionOutcomes.FromScrobble(Answer(401, Problems.Of("invalid_token", "x"))));
     }
 
     [Fact]
@@ -421,8 +445,8 @@ public class OutboxAndOutcomeTests
         {
             Assert.Equal(Core.CompletionOutcome.LostAnswer, CompletionOutcomes.FromHistoryItem(Answer(200, malformed), 0));
         }
-        Assert.Equal(Core.CompletionOutcome.ReplayExpired, CompletionOutcomes.FromHistoryItem(Answer(409, "{\"error\":{\"code\":\"idempotency_key_expired\",\"message\":\"x\"}}"), 0));
-        Assert.Equal(Core.CompletionOutcome.Refused, CompletionOutcomes.FromHistoryItem(Answer(403, "{\"error\":{\"code\":\"integration_released\",\"message\":\"x\"}}"), 0));
+        Assert.Equal(Core.CompletionOutcome.ReplayExpired, CompletionOutcomes.FromHistoryItem(Answer(409, Problems.Of("idempotency_key_expired", "x")), 0));
+        Assert.Equal(Core.CompletionOutcome.Refused, CompletionOutcomes.FromHistoryItem(Answer(403, Problems.Of("integration_released", "x")), 0));
     }
 }
 

@@ -90,7 +90,7 @@ public class FeedFollowerTests : IDisposable
         Setup();
         _h.Then(HttpStatusCode.OK, Page("c1", true, Title(5, "movie", "{\"old\":1}"), Title(7, "movie", "{}", 2)));
         await Follow();
-        _h.Then((HttpStatusCode)410, "{\"error\":{\"code\":\"resync_required\"}}")
+        _h.Then((HttpStatusCode)410, Problems.Of("resync_required"))
           .Then(HttpStatusCode.OK, Page("n1", false, Title(5, "movie", "{\"new\":1}")))
           .Then(HttpStatusCode.OK, Page("n2", true));
         Assert.Equal(FeedRunKind.CaughtUp, (await Follow()).Kind);
@@ -136,7 +136,7 @@ public class FeedFollowerTests : IDisposable
     public async Task AServerWaitAndPacingStopTheRun()
     {
         Setup();
-        _h.Then((HttpStatusCode)429, "{\"error\":{\"code\":\"rate_limited\"}}", ("Retry-After", "40"));
+        _h.Then((HttpStatusCode)429, Problems.Of("rate_limited"), ("Retry-After", "40"));
         var run = await Follow();
         Assert.Equal(FeedRunKind.Wait, run.Kind);
         Assert.True(run.NotBefore >= T0.AddSeconds(40));

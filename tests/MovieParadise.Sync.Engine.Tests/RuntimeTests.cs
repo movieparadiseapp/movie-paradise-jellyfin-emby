@@ -39,7 +39,7 @@ internal sealed class RouteHandler : HttpMessageHandler
         (HttpStatusCode Status, string Body) answer;
         lock (_routes)
         {
-            answer = _routes.TryGetValue(key, out var a) ? a : (HttpStatusCode.ServiceUnavailable, "{\"error\":{\"code\":\"unavailable\"}}");
+            answer = _routes.TryGetValue(key, out var a) ? a : (HttpStatusCode.ServiceUnavailable, Problems.Of("unavailable"));
         }
         return Task.FromResult(new HttpResponseMessage(answer.Status) { Content = new StringContent(answer.Body, Encoding.UTF8, "application/json") });
     }

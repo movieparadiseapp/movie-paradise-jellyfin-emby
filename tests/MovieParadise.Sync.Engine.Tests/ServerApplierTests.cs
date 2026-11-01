@@ -374,7 +374,7 @@ public class ServerApplierTests : IDisposable
         await Apply(); // projected: played
         Assert.True(_server.Items["m1"].UserData!.Played);
         Replicate(Title(5, 550, Lib())); // MP no longer shows it watched
-        _h.Then(HttpStatusCode.ServiceUnavailable, "{\"error\":{\"code\":\"unavailable\"}}");
+        _h.Then(HttpStatusCode.ServiceUnavailable, Problems.Of("unavailable"));
         var retry = await Apply();
         Assert.True(_server.Items["m1"].UserData!.Played); // verification unavailable: nothing cleared
         Assert.NotNull(retry);
@@ -610,7 +610,7 @@ public class ServerApplierTests : IDisposable
         if (kind == "second_page_fails")
         {
             _h.Then(HttpStatusCode.OK, "{\"structure_epoch\":1,\"items\":[{\"season\":1,\"number\":2,\"ids\":{\"mp\":202,\"tvdb\":9002}}],\"next_cursor\":\"p2\",\"complete\":false}")
-              .Then(HttpStatusCode.ServiceUnavailable, "{\"error\":{\"code\":\"unavailable\"}}");
+              .Then(HttpStatusCode.ServiceUnavailable, Problems.Of("unavailable"));
         }
         else
         {
@@ -825,7 +825,7 @@ public class ServerApplierTests : IDisposable
         });
         Replicate(Show(20, 121361, "{\"library\":null}"));
         _h.Then(_ => Roster(new[] { new MpEpisode(1, 2, new ProviderIds(tvdb: 9002), 202) }, "p2"))
-          .Then(HttpStatusCode.ServiceUnavailable, "{\"error\":{\"code\":\"unavailable\"}}");
+          .Then(HttpStatusCode.ServiceUnavailable, Problems.Of("unavailable"));
         var seen = _h.Seen.Count;
         await Apply();
         Assert.True(_server.Items["e2"].UserData!.Played); // the second page failed: nothing cleared
@@ -961,7 +961,7 @@ public class ServerApplierTests : IDisposable
         Replicate(Show(20, 121361, ProjectedE2));
         await Apply();
         Replicate(Show(20, 121361, "{\"library\":null}"));
-        _h.Then(HttpStatusCode.NotFound, "{\"error\":{\"code\":\"title_not_found\",\"message\":\"no title\"}}");
+        _h.Then(HttpStatusCode.NotFound, Problems.Of("title_not_found", "no title"));
         Assert.Null(await Apply());
         Assert.True(_server.Items["e2"].UserData!.Played);
         Assert.Contains(In(tx => Conflicts.Open(tx, A, 10)), c => c.Kind == "unwatch_mapping_invalid");
@@ -1088,7 +1088,7 @@ public class ServerApplierTests : IDisposable
         _now = T0.AddTicks(1234);
         Replicate(Show(20, 121361, "{\"library\":null}"));
         _h.Then(_ => Roster(new[] { new MpEpisode(1, 2, new ProviderIds(tvdb: 9002), 202) }, "p2"))
-          .Then(HttpStatusCode.ServiceUnavailable, "{\"error\":{\"code\":\"unavailable\"}}");
+          .Then(HttpStatusCode.ServiceUnavailable, Problems.Of("unavailable"));
         await Apply();
         _now = T0.AddMinutes(2);
         _h.Then(_ => Roster(new[] { new MpEpisode(1, 3, new ProviderIds(tvdb: 9003), 203) }));

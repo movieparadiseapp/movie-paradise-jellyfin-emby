@@ -121,7 +121,7 @@ public class IdentityResolverTests : IDisposable
         // A catalog title of the other type is not this one.
         _h.Then(HttpStatusCode.OK, TitleBody(43, "show"));
         Assert.Equal((ResolutionKind.Review, "type_mismatch"), ((await Title("movie", new ProviderIds(imdb: "tt9"))) is var r ? (r.Kind, r.Reason) : default));
-        _h.Then((HttpStatusCode)409, "{\"error\":{\"code\":\"ambiguous_title\"}}");
+        _h.Then((HttpStatusCode)409, Problems.Of("ambiguous_title"));
         Assert.Equal("ambiguous_title", (await Title("show", new ProviderIds(tvdb: 3))).Reason);
     }
 
@@ -129,7 +129,7 @@ public class IdentityResolverTests : IDisposable
     public async Task AnUnknownTitleIsFetchedByTheCatalogRequestNeverByAWrite()
     {
         Setup();
-        _h.Then(HttpStatusCode.NotFound, "{\"error\":{\"code\":\"title_not_found\"}}")
+        _h.Then(HttpStatusCode.NotFound, Problems.Of("title_not_found"))
           .Then(HttpStatusCode.OK, "{\"status\":\"pending\"}", ("Retry-After", "5"));
         var r = await Title("movie", new ProviderIds(tmdb: 700));
         Assert.Equal((ResolutionKind.Wait, "catalog_pending", T0.AddSeconds(5)), (r.Kind, r.Reason, r.NotBefore));
@@ -141,9 +141,9 @@ public class IdentityResolverTests : IDisposable
             "GET /v1/titles/tmdb%3Amovie%3A700", "POST /v1/titles/tmdb%3Amovie%3A700/request", "POST /v1/titles/tmdb%3Amovie%3A700/request",
         }, Requests());
         Assert.Equal("{\"type\":\"movie\"}", _h.Seen[1].Body);
-        _h.Then(HttpStatusCode.NotFound, "{\"error\":{\"code\":\"title_not_found\"}}").Then(HttpStatusCode.OK, "{\"status\":\"not_found\"}");
+        _h.Then(HttpStatusCode.NotFound, Problems.Of("title_not_found")).Then(HttpStatusCode.OK, "{\"status\":\"not_found\"}");
         Assert.Equal((ResolutionKind.Review, "title_not_found"), ((await Title("show", new ProviderIds(tvdb: 9))) is var g ? (g.Kind, g.Reason) : default));
-        _h.Then(HttpStatusCode.NotFound, "{\"error\":{\"code\":\"title_not_found\"}}").Then(HttpStatusCode.OK, "{\"status\":\"capped\"}", ("Retry-After", "3600"));
+        _h.Then(HttpStatusCode.NotFound, Problems.Of("title_not_found")).Then(HttpStatusCode.OK, "{\"status\":\"capped\"}", ("Retry-After", "3600"));
         var c = await Title("show", new ProviderIds(tvdb: 10));
         Assert.Equal((ResolutionKind.Wait, "catalog_capped", T0.AddHours(1)), (c.Kind, c.Reason, c.NotBefore));
     }
@@ -169,7 +169,7 @@ public class IdentityResolverTests : IDisposable
     public async Task DisagreeingIdsOnAFreshlyFetchedShowSendNoWrite()
     {
         Setup();
-        _h.Then(HttpStatusCode.NotFound, "{\"error\":{\"code\":\"title_not_found\"}}")
+        _h.Then(HttpStatusCode.NotFound, Problems.Of("title_not_found"))
           .Then(HttpStatusCode.OK, "{\"status\":\"known\",\"media_id\":\"mp:30\"}")
           .Then(HttpStatusCode.OK, Episodes(2, true, null, (1, 1, 301, 501, 601), (1, 2, 302, 502, 602)));
         var r = await Episode(new ProviderIds(tvdb: 777), new ProviderIds(tvdb: 501, tmdb: 602));
@@ -215,8 +215,8 @@ public class IdentityResolverTests : IDisposable
         Assert.Equal("mp:43", (await Title("show", new ProviderIds(tvdb: 600))).Ref);
         Assert.Equal(2, _h.Seen.Count);
         // The other order, through the catalog request.
-        _h.Then(HttpStatusCode.NotFound, "{\"error\":{\"code\":\"title_not_found\"}}").Then(HttpStatusCode.OK, "{\"status\":\"known\",\"media_id\":\"mp:51\"}")
-          .Then(HttpStatusCode.NotFound, "{\"error\":{\"code\":\"title_not_found\"}}").Then(HttpStatusCode.OK, "{\"status\":\"known\",\"media_id\":\"mp:50\"}");
+        _h.Then(HttpStatusCode.NotFound, Problems.Of("title_not_found")).Then(HttpStatusCode.OK, "{\"status\":\"known\",\"media_id\":\"mp:51\"}")
+          .Then(HttpStatusCode.NotFound, Problems.Of("title_not_found")).Then(HttpStatusCode.OK, "{\"status\":\"known\",\"media_id\":\"mp:50\"}");
         Assert.Equal("mp:51", (await Title("show", new ProviderIds(imdb: "tt5"))).Ref);
         Assert.Equal("mp:50", (await Title("movie", new ProviderIds(imdb: "tt5"))).Ref);
         Assert.Equal("mp:51", (await Title("show", new ProviderIds(imdb: "tt5"))).Ref);
@@ -230,14 +230,14 @@ public class IdentityResolverTests : IDisposable
         Setup();
         Hold((70, "show", 71, null, null));
         _h.Then(HttpStatusCode.OK, Episodes(3, false, "p2", (1, 1, 701, 7001, null)))
-          .Then((HttpStatusCode)429, "{\"error\":{\"code\":\"rate_limited\"}}", ("Retry-After", "60"));
+          .Then((HttpStatusCode)429, Problems.Of("rate_limited"), ("Retry-After", "60"));
         var r = await Episode(new ProviderIds(tmdb: 71), new ProviderIds(tvdb: 7003));
         Assert.Equal(ResolutionKind.Wait, r.Kind);
         // Paced: nothing is sent before the window opens.
         Assert.Equal("paced", (await Episode(new ProviderIds(tmdb: 71), new ProviderIds(tvdb: 7003))).Reason);
         Assert.Equal(2, _h.Seen.Count);
         _now = T0.AddMinutes(2);
-        _h.Then(HttpStatusCode.ServiceUnavailable, "{\"error\":{\"code\":\"unavailable\"}}", ("Retry-After", "5"));
+        _h.Then(HttpStatusCode.ServiceUnavailable, Problems.Of("unavailable"), ("Retry-After", "5"));
         Assert.Equal("index_unavailable", (await Episode(new ProviderIds(tmdb: 71), new ProviderIds(tvdb: 7003))).Reason);
         // A restart: a new resolver over the same journal.
         _now = T0.AddMinutes(3);
@@ -268,7 +268,7 @@ public class IdentityResolverTests : IDisposable
         Setup();
         Hold((60, "show", 61, null, null));
         _h.Then(HttpStatusCode.OK, Episodes(1, false, "p2", (1, 1, 601, 901, null)))
-          .Then((HttpStatusCode)409, "{\"error\":{\"code\":\"structure_changed\"}}")
+          .Then((HttpStatusCode)409, Problems.Of("structure_changed"))
           .Then(HttpStatusCode.OK, Episodes(2, false, "q2", (1, 1, 611, 911, null)))
           .Then(HttpStatusCode.OK, Episodes(2, true, null, (1, 2, 612, 912, null)));
         Assert.Equal("tvdb:912", (await Episode(new ProviderIds(tmdb: 61), new ProviderIds(tvdb: 912))).EpisodeRef);
