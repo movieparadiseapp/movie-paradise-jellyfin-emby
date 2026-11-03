@@ -1,9 +1,11 @@
 """Unit tests for tools/package.py's pure parts (7.0.0 Phase D1). Run: python3 -m unittest tools/test_package.py"""
 
+import contextlib
 import hashlib
 import io
 import json
 import sys
+import tempfile
 import unittest
 import zipfile
 from pathlib import Path
@@ -138,6 +140,99 @@ class Metadata(unittest.TestCase):
         json.dumps(doc)
 
 
+class LicenseEntries(unittest.TestCase):
+    COMMIT = "0123456789abcdef0123456789abcdef01234567"
+
+    def test_the_jellyfin_package_carries_the_mit_license_the_gpl_and_its_source_offer(self):
+        entries = package.license_entries(package.JELLYFIN, self.COMMIT, release=True)
+        self.assertEqual(set(entries), {"LICENSE", "THIRD-PARTY-NOTICES.md", "GPL-3.0.txt", "SOURCE.md"})
+        self.assertEqual(entries["LICENSE"], (package.ROOT / "LICENSE").read_bytes())
+        self.assertIn("MIT License", entries["LICENSE"].decode())
+        gpl = entries["GPL-3.0.txt"]
+        # The FSF's gpl-3.0.txt, byte for byte.
+        self.assertEqual(hashlib.sha256(gpl).hexdigest(), "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986")
+        source = entries["SOURCE.md"].decode()
+        self.assertIn(f"{package.REPO_URL}/tree/{self.COMMIT}", source)
+        self.assertIn("Release build", source)
+        self.assertNotIn("not for distribution", source)
+
+    def test_the_source_directions_name_every_required_source(self):
+        source = package.source_notice(self.COMMIT, release=True)
+        self.assertIn(f"{package.REPO_URL}/tree/{self.COMMIT}", source)
+        for required in package.JELLYFIN_REQUIRED_SOURCES:
+            where = f"{required.repository}/tree/{required.commit}" if required.commit else required.repository
+            self.assertIn(where, source)
+            self.assertIn(required.license, source)
+        self.assertIn("https://github.com/jellyfin/jellyfin/tree/83d0d0e7f76e23e2e085c8ff67d28b772d35967d", source)
+        self.assertIn("https://github.com/dotnet/dotnet/tree/0427b9abbead3fa64c6655eb4290c537397131fa", source)
+        self.assertIn("System", source)
+
+    NUSPEC = '<package><metadata><repository type="git" url="https://example.org/x" commit="{}" /></metadata></package>'
+
+    def restored(self, root: Path, overrides: dict | None = None) -> None:
+        for required in package.JELLYFIN_REQUIRED_SOURCES:
+            for package_id, version in required.packages:
+                folder = root / package_id / version
+                folder.mkdir(parents=True, exist_ok=True)
+                commit = (overrides or {}).get(package_id, required.commit)
+                (folder / f"{package_id}.nuspec").write_text(self.NUSPEC.format(commit))
+
+    def test_every_reference_must_be_ours_the_frameworks_or_listed(self):
+        framework = {"System.Runtime", "netstandard", "Microsoft.Extensions.Http"}
+        listed = {a for r in package.JELLYFIN_REQUIRED_SOURCES for a in r.assemblies}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.restored(root)
+            package.check_required_sources({"MovieParadise.Sync.Core", "System.Runtime", *listed}, framework, root)
+            with self.assertRaisesRegex(package.PackageError, "Newtonsoft.Json"):
+                package.check_required_sources({"System.Runtime", "Newtonsoft.Json"}, framework, root)
+
+    def test_a_listed_package_must_name_the_same_commit(self):
+        self.assertEqual(package.sdk_source_commit(self.NUSPEC.format("a" * 40)), "a" * 40)
+        self.assertIsNone(package.sdk_source_commit("<package />"))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.restored(root, {"jellyfin.data": "f" * 40})
+            with self.assertRaisesRegex(package.PackageError, "jellyfin.data"):
+                package.check_required_sources(set(), set(), root)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.restored(root)
+            (root / "microsoft.data.sqlite.core" / "10.0.14" / "microsoft.data.sqlite.core.nuspec").unlink()
+            with self.assertRaisesRegex(package.PackageError, "missing"):
+                package.check_required_sources(set(), set(), root)
+
+    def test_the_restored_packages_name_the_pinned_commits(self):
+        if not (package.nuget_packages_dir() / "jellyfin.model" / "12.4.0").is_dir():
+            self.skipTest("the solution is not restored here")
+        package.check_required_sources(set(), set(), package.nuget_packages_dir())
+
+    def test_a_release_reads_its_license_documents_from_its_commit(self):
+        head = package.git("rev-parse", "HEAD")
+        self.assertEqual(package.committed_file(head, "README.md"), package.git("show", "HEAD:README.md").encode() + b"\n")
+        seen = []
+        entries = package.license_entries(package.JELLYFIN, self.COMMIT, True, read=lambda path: seen.append(path) or b"x")
+        self.assertEqual(sorted(seen), ["LICENSE", "THIRD-PARTY-NOTICES.md", "licenses/GPL-3.0.txt"])
+        self.assertEqual(entries["LICENSE"], b"x")
+
+    def test_a_development_source_notice_says_so(self):
+        source = package.license_entries(package.JELLYFIN, self.COMMIT, release=False)["SOURCE.md"].decode()
+        self.assertIn("not for distribution", source)
+
+    def test_the_emby_package_carries_the_mit_license_and_the_notices_only(self):
+        entries = package.license_entries(package.EMBY, self.COMMIT, release=True)
+        self.assertEqual(set(entries), {"LICENSE", "THIRD-PARTY-NOTICES.md"})
+
+    def test_a_short_or_odd_commit_is_refused(self):
+        for commit in ("0123456", "", self.COMMIT.upper(), self.COMMIT + "\n"):
+            with self.assertRaises(package.PackageError):
+                package.source_notice(commit, release=True)
+
+    def test_no_license_document_collides_with_a_shipped_file(self):
+        for host in package.HOSTS:
+            self.assertFalse(set(package.license_entries(host, self.COMMIT, True)) & set(host.allowlist))
+
+
 class CheckDescriptors(unittest.TestCase):
     EMPTY = {"v": 1, "plugins": {}}
 
@@ -164,6 +259,18 @@ class CompareBuilds(unittest.TestCase):
 
 
 class Arguments(unittest.TestCase):
+    def test_a_release_build_is_blocked_until_the_source_list_is_complete(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            notes = Path(tmp) / "notes.md"
+            notes.write_text("notes\n")
+            args = ["build", "--release", "--jellyfin-client-id", CLIENT, "--emby-client-id", CLIENT, "--base-url", BASE,
+                    "--timestamp", "2026-11-01T00:00:00Z", "--notes", str(notes), "--out", str(Path(tmp) / "out")]
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                self.assertEqual(package.main(args), 2)
+            self.assertIn("binary releases are blocked", stderr.getvalue())
+            self.assertFalse((Path(tmp) / "out").exists())
+
     def test_release_only_flags_are_refused_on_a_development_build(self):
         self.assertEqual(package.main(["build", "--base-url", BASE, "--out", "/nonexistent/never"]), 2)
 

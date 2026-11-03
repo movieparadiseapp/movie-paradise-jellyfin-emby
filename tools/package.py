@@ -16,9 +16,12 @@ A RELEASE needs the production OAuth client of each host (P-10), an https base a
 hosted (P-11), a fixed timestamp and the release notes. It builds from the committed tree only and writes:
 
     jellyfin/manifest.json                        the Jellyfin repository (the address the guides give)
-    jellyfin/movieparadise-jellyfin_7.0.0.0.zip   the DLLs (Jellyfin writes its own meta.json on install)
+    jellyfin/movieparadise-jellyfin_7.0.0.0.zip   the DLLs + the license documents (Jellyfin writes its own meta.json
+                                                  on install)
+    jellyfin/SOURCE.md                            the package's GPL source directions, beside the zip
+    emby/LICENSE                                  the MIT text, beside the bare DLL
     emby/MovieParadise.Emby.dll (+ .sha256)       the download the guides give (no archive to extract)
-    emby/movieparadise-emby_7.0.0.0.zip           the DLL + RELEASE-NOTES.md, for archives
+    emby/movieparadise-emby_7.0.0.0.zip           the DLL + RELEASE-NOTES.md + the license documents, for archives
     emby/release.json                             version, minimum server, checksum, download address
     client-descriptors.json                       the file both clients ship (app assets/config/media_server_plugins.json,
                                                   web src/config/media-server-plugins.json), in ONE release
@@ -36,6 +39,7 @@ import hashlib
 import io
 import ipaddress
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -55,6 +59,64 @@ KNOWN_BUILD_PRODUCTS = (".pdb", ".deps.json")
 # Zip entries carry this fixed time and mode, so the same files always give the same bytes.
 ZIP_TIME = (2026, 1, 1, 0, 0, 0)
 ZIP_MODE = 0o644
+# The public repository: the Jellyfin package's SOURCE.md points at the commit it was built from (the GPL source offer).
+REPO_URL = "https://github.com/movieparadiseapp/movie-paradise-jellyfin-emby"
+
+
+@dataclass(frozen=True)
+class RequiredSource:
+    """A library the Jellyfin package requires but does not contain (the server supplies it), and where its source is.
+    `assemblies`: what the shipped DLLs reference directly (empty: needed only by another entry). `packages`: the restored
+    (NuGet id, version) whose nuspec must name `commit` (checked at every build)."""
+    name: str
+    license: str
+    repository: str
+    commit: str | None
+    assemblies: tuple[str, ...] = ()
+    packages: tuple[tuple[str, str], ...] = ()
+    note: str = ""
+
+
+# Every assembly the shipped Jellyfin DLLs reference DIRECTLY is our own, part of the .NET 10 shared frameworks the server
+# runs on (GPL-3.0 section 1, System Libraries), or listed here; the build refuses anything else (check_required_sources).
+# That check covers direct references only: the libraries these depend on (for example Polly 8.7.0 under
+# Jellyfin.Database.Implementations) and pinned revisions for SQLitePCLRaw 2.1.13 and the bundled SQLite are NOT
+# resolved yet, so binary releases stay blocked (BINARY_RELEASE_BLOCKED) until they are, or are documented as exempt.
+JELLYFIN_REQUIRED_SOURCES = (
+    RequiredSource(
+        name="Jellyfin 12.4.0 (Jellyfin.Controller, Jellyfin.Model, Jellyfin.Common, Jellyfin.Data, "
+        "Jellyfin.Database.Implementations)",
+        license="GPL-3.0-only",
+        repository="https://github.com/jellyfin/jellyfin",
+        commit="83d0d0e7f76e23e2e085c8ff67d28b772d35967d",
+        assemblies=("MediaBrowser.Controller", "MediaBrowser.Model", "MediaBrowser.Common", "Jellyfin.Data",
+                    "Jellyfin.Database.Implementations"),
+        packages=(("jellyfin.controller", "12.4.0"), ("jellyfin.model", "12.4.0"), ("jellyfin.common", "12.4.0"),
+                  ("jellyfin.data", "12.4.0"), ("jellyfin.database.implementations", "12.4.0")),
+    ),
+    RequiredSource(
+        name="Microsoft.Data.Sqlite 10.0.14",
+        license="MIT",
+        repository="https://github.com/dotnet/dotnet",
+        commit="0427b9abbead3fa64c6655eb4290c537397131fa",
+        assemblies=("Microsoft.Data.Sqlite",),
+        packages=(("microsoft.data.sqlite.core", "10.0.14"),),
+    ),
+    RequiredSource(
+        name="SQLitePCLRaw 2.1.13 (used by Microsoft.Data.Sqlite)",
+        license="Apache-2.0",
+        repository="https://github.com/ericsink/SQLitePCL.raw",
+        commit=None,
+        note="its packages name the repository but no commit, and the repository has no 2.1.13 tag",
+    ),
+    RequiredSource(
+        name="SQLite (the native library SQLitePCLRaw loads)",
+        license="public domain",
+        repository="https://sqlite.org/src",
+        commit=None,
+        note="the version is the one bundled with the server",
+    ),
+)
 
 
 class PackageError(Exception):
@@ -126,6 +188,119 @@ def select_shipped(files: dict[str, bytes], allowlist: tuple[str, ...]) -> dict[
     if missing or extra:
         raise PackageError(f"publish output does not match the allowlist: missing {missing}, unexpected {extra}")
     return kept
+
+
+def source_notice(commit: str, release: bool) -> str:
+    """SOURCE.md of the Jellyfin package: where its complete corresponding source is."""
+    if not re.fullmatch(r"[0-9a-f]{40}", commit):
+        raise PackageError(f"not a full commit id: {commit!r}")
+    build = "Release build" if release else "Development build (may include uncommitted changes; not for distribution)"
+    lines = [
+        "# Source code",
+        "",
+        f"Movie Paradise for Jellyfin {DISPLAY_VERSION}. {build}.",
+        "",
+        "Because the plugin is built against Jellyfin's GPL-3.0-only libraries, this package is distributed under the GNU",
+        "General Public License, version 3 (GPL-3.0.txt). Its corresponding source, all public and kept available for as",
+        "long as this package is offered:",
+        "",
+        "- This plugin, including the script that builds this package (tools/package.py):",
+        f"  {REPO_URL}/tree/{commit}",
+        "",
+        "The libraries it references directly are not included here (your Jellyfin server supplies them). Their sources:",
+        "",
+    ]
+    for required in JELLYFIN_REQUIRED_SOURCES:
+        where = f"{required.repository}/tree/{required.commit}" if required.commit else required.repository
+        lines.append(f"- {required.name}, {required.license}: {where}" + (f" ({required.note})" if required.note else ""))
+    lines += [
+        "",
+        "Its other direct references are the .NET 10 runtime and the ASP.NET Core shared framework the server runs on",
+        "(System Libraries in the GPL's terms). The sources of these libraries' own dependencies are not listed yet; a",
+        "release build refuses until they are. The project's own source code is also available under the MIT License",
+        "(LICENSE).",
+        "THIRD-PARTY-NOTICES.md lists every library the plugins use.",
+        "",
+    ]
+    return "\n".join(lines)
+
+
+def sdk_source_commit(nuspec: str) -> str | None:
+    """The <repository commit="..."> a nuspec names, or None."""
+    found = re.search(r'<repository\b[^>]*\bcommit="([0-9a-f]{40})"', nuspec)
+    return found.group(1) if found else None
+
+
+# Why `build --release` refuses today (THIRD-PARTY-NOTICES.md, "Before the first binary release"). Development builds
+# and publishing the source are unaffected.
+BINARY_RELEASE_BLOCKED = (
+    "binary releases are blocked until the Jellyfin package's corresponding-source list is complete: pinned revisions "
+    "for SQLitePCLRaw 2.1.13 and the bundled SQLite, and the sources of the Jellyfin packages' own dependencies (or a "
+    "documented exemption); see THIRD-PARTY-NOTICES.md, 'Before the first binary release'"
+)
+
+
+def check_required_sources(references: set[str], framework: set[str], packages_dir: Path) -> None:
+    """Every referenced assembly is our own, a shared-framework assembly or covered by JELLYFIN_REQUIRED_SOURCES, and
+    every listed package's restored nuspec names the commit the source directions give."""
+    listed = {name for required in JELLYFIN_REQUIRED_SOURCES for name in required.assemblies}
+    unknown = sorted(r for r in references if not r.startswith("MovieParadise.") and r not in framework and r not in listed)
+    if unknown:
+        raise PackageError(f"the Jellyfin DLLs reference {unknown}: add their source to JELLYFIN_REQUIRED_SOURCES")
+    for required in JELLYFIN_REQUIRED_SOURCES:
+        for package_id, version in required.packages:
+            nuspec = packages_dir / package_id / version / f"{package_id}.nuspec"
+            if not nuspec.is_file():
+                raise PackageError(f"{nuspec} is missing: restore the solution first")
+            named = sdk_source_commit(nuspec.read_text())
+            if named != required.commit:
+                raise PackageError(f"{package_id} {version} names source commit {named}, the notices say {required.commit}")
+
+
+def shared_framework_assemblies(major: int = 10) -> set[str]:
+    """The assembly names of the newest installed Microsoft.NETCore.App and Microsoft.AspNetCore.App of `major` (the
+    runtime Jellyfin 12.4 runs on)."""
+    names: set[str] = set()
+    for framework in ("Microsoft.NETCore.App", "Microsoft.AspNetCore.App"):
+        found = []
+        for line in run(["dotnet", "--list-runtimes"], ROOT).splitlines():
+            match = re.match(rf"^{re.escape(framework)} ({major}\.\d+\.\d+) \[(.+)\]$", line.strip())
+            if match:
+                found.append((tuple(int(x) for x in match.group(1).split(".")), Path(match.group(2)) / match.group(1)))
+        if not found:
+            raise PackageError(f"no {framework} {major}.x runtime installed: the reference check needs it")
+        names |= {dll.stem for dll in max(found)[1].glob("*.dll")}
+    return names
+
+
+def assembly_references(dlls: dict[str, bytes], scratch: Path) -> set[str]:
+    """The assembly names the given DLLs reference (tools/assembly_refs.cs)."""
+    folder = scratch / "references"
+    folder.mkdir()
+    for name, data in dlls.items():
+        (folder / name).write_bytes(data)
+    out = run(["dotnet", "run", str(ROOT / "tools" / "assembly_refs.cs"), "--", *sorted(str(folder / n) for n in dlls)], ROOT)
+    return {line.split("\t")[1] for line in out.splitlines() if line.count("\t") == 2}
+
+
+def nuget_packages_dir() -> Path:
+    return Path(os.environ.get("NUGET_PACKAGES") or Path.home() / ".nuget" / "packages")
+
+
+def committed_file(commit: str, path: str) -> bytes:
+    return subprocess.run(["git", "show", f"{commit}:{path}"], cwd=ROOT, capture_output=True, check=True).stdout
+
+
+def license_entries(host: Host, commit: str, release: bool, read=None) -> dict[str, bytes]:
+    """The license documents a package carries next to its DLLs: LICENSE and THIRD-PARTY-NOTICES.md in both; the
+    Jellyfin package also carries the GPL text and SOURCE.md. `read` gives a repository file's bytes (a release reads
+    them from its commit, like its sources)."""
+    read = read or (lambda path: (ROOT / path).read_bytes())
+    entries = {"LICENSE": read("LICENSE"), "THIRD-PARTY-NOTICES.md": read("THIRD-PARTY-NOTICES.md")}
+    if host is JELLYFIN:
+        entries["GPL-3.0.txt"] = read("licenses/GPL-3.0.txt")
+        entries["SOURCE.md"] = source_notice(commit, release).encode()
+    return entries
 
 
 def deterministic_zip(entries: dict[str, bytes]) -> bytes:
@@ -271,12 +446,12 @@ def git(*args: str) -> str:
     return run(["git", *args], ROOT).strip()
 
 
-def source_copy(destination: Path, committed_only: bool) -> None:
-    """A fresh copy of the sources: the committed tree for a release, the working tree (tracked and untracked, not
-    ignored) for a development build."""
+def source_copy(destination: Path, committed_only: bool, commit: str) -> None:
+    """A fresh copy of the sources: the given commit for a release (the one its notices name, read once before any
+    build), the working tree (tracked and untracked, not ignored) for a development build."""
     destination.mkdir(parents=True)
     if committed_only:
-        archive = subprocess.run(["git", "archive", "--format=tar", "HEAD"], cwd=ROOT, capture_output=True, check=True)
+        archive = subprocess.run(["git", "archive", "--format=tar", commit], cwd=ROOT, capture_output=True, check=True)
         subprocess.run(["tar", "-x", "-C", str(destination)], input=archive.stdout, check=True)
         return
     listed = git("ls-files", "-co", "--exclude-standard", "-z").split("\0")
@@ -317,11 +492,11 @@ def publish(copy: Path, host: Host, client_id: str, out: Path) -> dict[str, byte
     return select_shipped(files, host.allowlist)
 
 
-def build_twice(host: Host, client_id: str, committed_only: bool, scratch: Path) -> dict[str, bytes]:
+def build_twice(host: Host, client_id: str, committed_only: bool, scratch: Path, commit: str) -> dict[str, bytes]:
     shipped = []
     for run_index in (1, 2):
         copy = scratch / f"{host.key}-source-{run_index}"
-        source_copy(copy, committed_only)
+        source_copy(copy, committed_only, commit)
         shipped.append(publish(copy, host, client_id, scratch / f"{host.key}-out-{run_index}"))
     compare_builds(shipped[0], shipped[1], host.key)
     return shipped[0]
@@ -341,6 +516,8 @@ def write_json(path: Path, value: object) -> None:
 
 def cmd_build(args: argparse.Namespace) -> int:
     release = args.release
+    if release:
+        raise PackageError(BINARY_RELEASE_BLOCKED)
     if release:
         base = validate_release_inputs(
             args.jellyfin_client_id, args.emby_client_id, args.base_url, args.timestamp,
@@ -369,18 +546,28 @@ def cmd_build(args: argparse.Namespace) -> int:
     if out.exists():
         raise PackageError(f"{out} exists: choose a new --out")
     dev = not release
+    # Read once, before any build: the release sources are archived from exactly this commit and the notices name it.
+    commit = git("rev-parse", "HEAD")
     with tempfile.TemporaryDirectory(prefix="mp-package-") as tmp:
         scratch = Path(tmp)
-        jellyfin = build_twice(JELLYFIN, ids["jellyfin"], release, scratch)
-        emby = build_twice(EMBY, ids["emby"], release, scratch)
+        jellyfin = build_twice(JELLYFIN, ids["jellyfin"], release, scratch, commit)
+        emby = build_twice(EMBY, ids["emby"], release, scratch, commit)
+        check_required_sources(assembly_references(jellyfin, scratch), shared_framework_assemblies(), nuget_packages_dir())
+    read = (lambda path: committed_file(commit, path)) if release else None
 
-    jellyfin_zip = deterministic_zip(jellyfin)
-    if jellyfin_zip != deterministic_zip(dict(reversed(list(jellyfin.items())))):
+    jellyfin_files = {**jellyfin, **license_entries(JELLYFIN, commit, release, read)}
+    jellyfin_zip = deterministic_zip(jellyfin_files)
+    if jellyfin_zip != deterministic_zip(dict(reversed(list(jellyfin_files.items())))):
         raise PackageError("the Jellyfin zip depends on entry order")
     emby_dll = emby["MovieParadise.Emby.dll"]
-    emby_zip = deterministic_zip({"MovieParadise.Emby.dll": emby_dll, "RELEASE-NOTES.md": notes.encode()})
+    emby_zip = deterministic_zip(
+        {"MovieParadise.Emby.dll": emby_dll, "RELEASE-NOTES.md": notes.encode(), **license_entries(EMBY, commit, release, read)}
+    )
 
     write(out / "jellyfin" / jellyfin_zip_name(dev), jellyfin_zip)
+    # Beside the downloads too: the Jellyfin source directions next to its zip, the MIT text next to the bare Emby DLL.
+    write(out / "jellyfin" / "SOURCE.md", jellyfin_files["SOURCE.md"])
+    write(out / "emby" / "LICENSE", license_entries(EMBY, commit, release, read)["LICENSE"])
     write(out / "emby" / ("MovieParadise.Emby.dll" if release else "MovieParadise.Emby-dev.dll"), emby_dll)
     write(out / "emby" / emby_zip_name(dev), emby_zip)
     if release:
@@ -398,7 +585,7 @@ def cmd_build(args: argparse.Namespace) -> int:
         {
             "version": VERSION,
             "mode": "release" if release else ("development + smoke manifest" if base else "development"),
-            "commit": git("rev-parse", "HEAD"),
+            "commit": commit,
             "workingTreeChanges": bool(git("status", "--porcelain")),
             "sdk": {"dotnet": run(["dotnet", "--version"], ROOT).strip(), "globalJson": global_json.get("sdk", {})},
             "clientIds": ids,

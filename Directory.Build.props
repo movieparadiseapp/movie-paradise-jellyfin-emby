@@ -7,5 +7,7 @@
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
     <Deterministic>true</Deterministic>
     <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
+    <!-- The copyright notice travels in every DLL, including the bare Emby download (LICENSE, MIT). -->
+    <Copyright>Copyright (c) 2026 Talha Kerpiççi</Copyright>
   </PropertyGroup>
 </Project>
