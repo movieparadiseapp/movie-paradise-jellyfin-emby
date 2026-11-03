@@ -40,10 +40,10 @@ namespace MovieParadise.Jellyfin
     public sealed class PluginConfiguration : BasePluginConfiguration
     {
         /// <summary>The developer API's address. Every setting here applies after a server restart.</summary>
-        public string ApiBase { get; set; } = "https://developer-api.movieparadise.app/";
+        public string ApiBase { get; set; } = "https://platform.movieparadise.app/";
 
         /// <summary>The API's resource identifier the tokens are minted for.</summary>
-        public string Resource { get; set; } = "https://developer-api.movieparadise.app";
+        public string Resource { get; set; } = "https://platform.movieparadise.app";
 
         /// <summary>The name shown for this server in Movie Paradise (empty: the server's own name).</summary>
         public string Label { get; set; } = "";

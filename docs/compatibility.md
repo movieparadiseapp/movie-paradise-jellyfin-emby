@@ -100,8 +100,9 @@ The plugin as built (Release, our DLLs only, with a meta.json) in the same pinne
 build of `platform/plugins-api` (app role on :4300 with the write executor, platform role on :4100, a fresh database at
 migration 718, quotas off), a dev OAuth client from `oauth-apps create` + `oauth-apps media-server ... jellyfin`, and two
 local accounts (one Free, one Premium). Jellyfin reaches the platform at the bridge address (`ApiBase`
-`http://172.17.0.1:4100/`); the resource stays the default `https://developer-api.movieparadise.app` (the platform's
-issuer must be an https identifier; it is not the address requests go to).
+`http://172.17.0.1:4100/`); the resource stayed the default of that time, `https://developer-api.movieparadise.app`
+(the pre-rename host; the default is `https://platform.movieparadise.app` since Nov 3). The platform's issuer must be an
+https identifier; it is not the address requests go to.
 
 **Exercised and passing:**
 - Loading: "Loaded plugin: Movie Paradise 7.0.0.0"; the journal is created in the plugin's data folder; the page API

@@ -16,7 +16,7 @@ namespace MovieParadise.Sync.Engine
     public sealed class LinkOptions
     {
         public string ClientId { get; set; } = "";
-        public string Resource { get; set; } = "https://developer-api.movieparadise.app";
+        public string Resource { get; set; } = "https://platform.movieparadise.app";
         public string Scope { get; set; } = "library:read library:write scrobble:write";
 
         /// <summary>The server's own id (the claim's installation_id).</summary>
