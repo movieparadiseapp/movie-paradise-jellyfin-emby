@@ -18,9 +18,6 @@
 A development build is never released: the release is rebuilt with the production client ids.
 
 ## Build
-**Blocked today:** `build --release` refuses until the Jellyfin package's corresponding-source list is complete
-(THIRD-PARTY-NOTICES.md, "Before the first binary release"). Development builds work.
-
 From a clean, committed tree (the build refuses uncommitted changes):
 
 ```bash
@@ -54,8 +51,10 @@ directory may hold only the known build products and exactly the shipped DLLs. T
 0. Push the release commit to the public repository and tag it `v7.0.0` BEFORE uploading anything: the Jellyfin
    package's SOURCE.md names that commit as its GPL source, so it must be public first and must never be rewritten.
    Keep every source link in SOURCE.md working for as long as the package is offered (this repository's commit and
-   the required libraries' sources; the packager refuses a build whose DLLs reference an unlisted library or whose
-   restored packages name other commits than the list in tools/package.py).
+   the required libraries' sources; the packager refuses a build whose DLLs reference an unlisted library, whose
+   restore resolves a package the list in tools/package.py does not cover, or whose restored packages name other
+   commits than that list). The libraries' sources are on their authors' servers: if one of those links stops
+   working, the package must come down or the source must be offered from a place of ours.
 1. Upload the files above; check that each address answers and that the downloaded zip and DLL match `build-info.json`.
 2. Put `client-descriptors.json` into BOTH clients in the same release: the app's `assets/config/media_server_plugins.json`
    and the web's `src/config/media-server-plugins.json`, then check they agree:

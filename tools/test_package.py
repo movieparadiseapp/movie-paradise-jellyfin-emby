@@ -160,22 +160,34 @@ class LicenseEntries(unittest.TestCase):
         source = package.source_notice(self.COMMIT, release=True)
         self.assertIn(f"{package.REPO_URL}/tree/{self.COMMIT}", source)
         for required in package.JELLYFIN_REQUIRED_SOURCES:
-            where = f"{required.repository}/tree/{required.commit}" if required.commit else required.repository
-            self.assertIn(where, source)
-            self.assertIn(required.license, source)
+            self.assertRegex(required.commit, r"^[0-9a-f]{40,64}$")
+            self.assertIn(required.commit, required.address)
+            self.assertIn(f"- {required.name}, {required.license}: {required.address}", source)
         self.assertIn("https://github.com/jellyfin/jellyfin/tree/83d0d0e7f76e23e2e085c8ff67d28b772d35967d", source)
         self.assertIn("https://github.com/dotnet/dotnet/tree/0427b9abbead3fa64c6655eb4290c537397131fa", source)
-        self.assertIn("System", source)
+        self.assertIn("https://github.com/ericsink/SQLitePCL.raw/tree/0873d14f6dcb3a8537444679468499ab9f5a782a", source)
+        self.assertIn(f"https://sqlite.org/src/info/{package.SQLITE_CHECKIN}", source)
+        self.assertIn("System Libraries", source)
+        self.assertNotIn("not listed yet", source)
+        # The directly referenced libraries come first, the ones those need after their own heading.
+        direct, _, chain = source.partition("The libraries those need in turn")
+        self.assertIn("Microsoft.Data.Sqlite 10.0.14", direct)
+        self.assertNotIn("Polly", direct)
+        self.assertIn("Polly 8.7.0", chain)
 
-    NUSPEC = '<package><metadata><repository type="git" url="https://example.org/x" commit="{}" /></metadata></package>'
+    NUSPEC = '<package><metadata><repository type="git" url="{}" commit="{}" /></metadata></package>'
+    NUSPEC_NO_COMMIT = '<package><metadata><repository type="git" url="{}" /></metadata></package>'
 
     def restored(self, root: Path, overrides: dict | None = None) -> None:
+        """The listed packages as a restore leaves them: each nuspec names its source's commit, and a source whose
+        commit comes from the repository's history names the repository only. `overrides`: package id -> nuspec text."""
         for required in package.JELLYFIN_REQUIRED_SOURCES:
             for package_id, version in required.packages:
                 folder = root / package_id / version
                 folder.mkdir(parents=True, exist_ok=True)
-                commit = (overrides or {}).get(package_id, required.commit)
-                (folder / f"{package_id}.nuspec").write_text(self.NUSPEC.format(commit))
+                text = (self.NUSPEC_NO_COMMIT.format(required.repository) if required.commit_from_history
+                        else self.NUSPEC.format(required.repository, required.commit))
+                (folder / f"{package_id}.nuspec").write_text((overrides or {}).get(package_id, text))
 
     def test_every_reference_must_be_ours_the_frameworks_or_listed(self):
         framework = {"System.Runtime", "netstandard", "Microsoft.Extensions.Http"}
@@ -188,11 +200,12 @@ class LicenseEntries(unittest.TestCase):
                 package.check_required_sources({"System.Runtime", "Newtonsoft.Json"}, framework, root)
 
     def test_a_listed_package_must_name_the_same_commit(self):
-        self.assertEqual(package.sdk_source_commit(self.NUSPEC.format("a" * 40)), "a" * 40)
+        self.assertEqual(package.sdk_source_commit(self.NUSPEC.format("https://example.org/x", "a" * 40)), "a" * 40)
+        self.assertIsNone(package.sdk_source_commit(self.NUSPEC_NO_COMMIT.format("https://example.org/x")))
         self.assertIsNone(package.sdk_source_commit("<package />"))
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            self.restored(root, {"jellyfin.data": "f" * 40})
+            self.restored(root, {"jellyfin.data": self.NUSPEC.format("https://github.com/jellyfin/jellyfin", "f" * 40)})
             with self.assertRaisesRegex(package.PackageError, "jellyfin.data"):
                 package.check_required_sources(set(), set(), root)
         with tempfile.TemporaryDirectory() as tmp:
@@ -200,6 +213,33 @@ class LicenseEntries(unittest.TestCase):
             self.restored(root)
             (root / "microsoft.data.sqlite.core" / "10.0.14" / "microsoft.data.sqlite.core.nuspec").unlink()
             with self.assertRaisesRegex(package.PackageError, "missing"):
+                package.check_required_sources(set(), set(), root)
+
+    def test_a_commit_found_in_the_history_still_needs_the_package_to_name_that_repository(self):
+        raw = next(r for r in package.JELLYFIN_REQUIRED_SOURCES if r.commit_from_history)
+        (package_id, _), = raw.packages
+        cases = {
+            "names the repository, no commit": (self.NUSPEC_NO_COMMIT.format(raw.repository), None),
+            "names the same commit": (self.NUSPEC.format(raw.repository, raw.commit), None),
+            "names another repository": (self.NUSPEC_NO_COMMIT.format("https://example.org/fork"), "does not name"),
+            "names no repository": ("<package />", "does not name"),
+            "names another commit": (self.NUSPEC.format(raw.repository, "f" * 40), "names source commit"),
+        }
+        for label, (nuspec, refusal) in cases.items():
+            with self.subTest(label), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                self.restored(root, {package_id: nuspec})
+                if refusal is None:
+                    package.check_required_sources(set(), set(), root)
+                else:
+                    with self.assertRaisesRegex(package.PackageError, refusal):
+                        package.check_required_sources(set(), set(), root)
+
+    def test_only_a_source_marked_so_may_come_without_a_commit_in_its_package(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.restored(root, {"polly": self.NUSPEC_NO_COMMIT.format("https://github.com/App-vNext/Polly")})
+            with self.assertRaisesRegex(package.PackageError, "polly 8.7.0 names source commit None"):
                 package.check_required_sources(set(), set(), root)
 
     def test_the_restored_packages_name_the_pinned_commits(self):
@@ -233,6 +273,127 @@ class LicenseEntries(unittest.TestCase):
             self.assertFalse(set(package.license_entries(host, self.COMMIT, True)) & set(host.allowlist))
 
 
+class SourceChain(unittest.TestCase):
+    """The source directions cover everything the Jellyfin build restores (check_source_chain)."""
+
+    FRAMEWORK = {"System.Runtime", "System.Text.Json", "Microsoft.Extensions.Logging"}
+
+    def listed(self) -> dict:
+        """The smallest graph that passes: every listed package, and the build-only ones bringing nothing."""
+        graph = {found: {"Some.Assembly"} for r in package.JELLYFIN_REQUIRED_SOURCES for found in r.packages}
+        graph.update({found: set() for found in package.BUILD_ONLY_PACKAGES})
+        return graph
+
+    def test_the_listed_packages_alone_pass(self):
+        package.check_source_chain(self.listed(), self.FRAMEWORK)
+
+    def test_framework_packages_need_no_entry(self):
+        graph = self.listed()
+        graph[("system.text.json", "8.0.5")] = {"System.Text.Json"}
+        graph[("microsoft.extensions.logging", "10.0.14")] = {"Microsoft.Extensions.Logging"}
+        package.check_source_chain(graph, self.FRAMEWORK)
+
+    def test_a_package_that_brings_no_assembly_is_not_taken_for_build_tooling(self):
+        graph = self.listed()
+        graph[("quiet.package", "1.0.0")] = set()
+        with self.assertRaisesRegex(package.PackageError, r"restores \['quiet.package 1.0.0'\]"):
+            package.check_source_chain(graph, self.FRAMEWORK)
+        # Nor is a framework-named assembly enough when the package also brings something native.
+        graph = self.listed()
+        graph[("native.carrier", "1.0.0")] = {"System.Text.Json", "libcarrier.so"}
+        with self.assertRaisesRegex(package.PackageError, r"restores \['native.carrier 1.0.0'\]"):
+            package.check_source_chain(graph, self.FRAMEWORK)
+
+    def test_a_build_only_package_must_bring_nothing_and_still_be_restored(self):
+        graph = self.listed()
+        graph[("netstandard.library", "2.0.3")] = {"Surprise"}
+        with self.assertRaisesRegex(package.PackageError, r"restores \['netstandard.library 2.0.3'\]"):
+            package.check_source_chain(graph, self.FRAMEWORK)
+        graph = self.listed()
+        del graph[("microsoft.netcore.platforms", "1.1.0")]
+        with self.assertRaisesRegex(package.PackageError, r"names \['microsoft.netcore.platforms 1.1.0'\], which"):
+            package.check_source_chain(graph, self.FRAMEWORK)
+
+    def test_an_unlisted_library_is_refused_by_name(self):
+        graph = self.listed()
+        graph[("newtonsoft.json", "13.0.4")] = {"Newtonsoft.Json"}
+        # One assembly outside the frameworks is enough, whatever else the package brings.
+        graph[("mixed.package", "1.0.0")] = {"System.Text.Json", "Mixed.Extra"}
+        with self.assertRaisesRegex(package.PackageError, r"restores \['mixed.package 1.0.0', 'newtonsoft.json 13.0.4'\]"):
+            package.check_source_chain(graph, self.FRAMEWORK)
+
+    def test_another_version_of_a_listed_library_is_refused_both_ways(self):
+        graph = self.listed()
+        graph[("polly", "8.8.0")] = graph.pop(("polly", "8.7.0"))
+        with self.assertRaisesRegex(package.PackageError, r"restores \['polly 8.8.0'\]"):
+            package.check_source_chain(graph, self.FRAMEWORK)
+
+    def test_an_entry_the_build_no_longer_restores_is_refused(self):
+        graph = self.listed()
+        del graph[("nebml", "1.1.0.5")]
+        with self.assertRaisesRegex(package.PackageError, r"names \['nebml 1.1.0.5'\], which the Jellyfin build no longer"):
+            package.check_source_chain(graph, self.FRAMEWORK)
+
+    def assets(self, folder: Path, libraries: dict, targets: dict) -> Path:
+        path = folder / "obj" / "project.assets.json"
+        path.parent.mkdir(parents=True)
+        path.write_text(json.dumps({"targets": targets, "libraries": libraries}))
+        return path
+
+    def test_the_graph_is_read_from_the_host_and_from_the_projects_it_references(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # The adapter keeps one package private: only its own restore names it.
+            self.assets(root / "Adapter", {}, {".NETStandard,Version=v2.0": {
+                "Private.Package/1.0.0": {"type": "package", "compile": {"lib/netstandard2.0/Private.dll": {}}},
+                "Tooling.Only/2.0.0": {"type": "package", "compile": {"lib/netstandard2.0/_._": {}}},
+                "Native.Carrier/4.0.0": {"type": "package", "native": {"runtimes/linux-x64/native/libcarrier.so": {}},
+                                         "runtimeTargets": {"runtimes/win/lib/net10.0/Carrier.Windows.dll": {"rid": "win"}}},
+            }})
+            host = self.assets(root / "Host", {"Adapter/1.0.0": {"type": "project", "path": "../Adapter/Adapter.csproj"}}, {
+                "net10.0": {
+                    "Adapter/1.0.0": {"type": "project"},
+                    "Some.Sdk/3.1.0": {"type": "package", "compile": {"lib/net10.0/Some.Sdk.dll": {}},
+                                       "runtime": {"lib/net10.0/Some.Sdk.dll": {}, "lib/net10.0/Some.Extra.dll": {}}},
+                },
+                # A second target of the same project adds to the same package's assemblies.
+                "net10.0/linux-x64": {"Some.Sdk/3.1.0": {"type": "package", "runtime": {"lib/net10.0/Some.Native.Shim.dll": {}}}},
+            })
+            self.assertEqual(package.restored_packages(host), {
+                ("some.sdk", "3.1.0"): {"Some.Sdk", "Some.Extra", "Some.Native.Shim"},
+                ("private.package", "1.0.0"): {"Private"},
+                ("tooling.only", "2.0.0"): set(),
+                ("native.carrier", "4.0.0"): {"libcarrier.so", "Carrier.Windows"},
+            })
+
+    def test_a_project_that_was_not_restored_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            host = self.assets(Path(tmp) / "Host", {"Gone/1.0.0": {"type": "project", "path": "../Gone/Gone.csproj"}},
+                               {"net10.0": {"Gone/1.0.0": {"type": "project"}}})
+            with self.assertRaisesRegex(package.PackageError, "Gone/obj/project.assets.json is missing"):
+                package.restored_packages(host)
+
+    def test_the_restored_solution_is_covered(self):
+        host = package.ROOT / Path(package.JELLYFIN.project).parent / "obj" / "project.assets.json"
+        if not host.is_file():
+            self.skipTest("the solution is not restored here")
+        graph = package.restored_packages(host)
+        # The adapter's private SQLite reference is in the graph: reading the host's file alone would miss it.
+        self.assertIn(("microsoft.data.sqlite.core", "10.0.14"), graph)
+        self.assertIn(("sqlitepclraw.core", "2.1.13"), graph)
+        package.check_source_chain(graph, package.shared_framework_assemblies())
+
+    def test_the_named_sqlite_check_in_is_the_one_inside_sqlitepclraw_lib_e_sqlite3_2_1_13(self):
+        library = (package.nuget_packages_dir() / "sqlitepclraw.lib.e_sqlite3" / "2.1.13" / "runtimes" / "linux-x64" /
+                   "native" / "libe_sqlite3.so")
+        if not library.is_file():
+            self.skipTest("SQLitePCLRaw.lib.e_sqlite3 2.1.13 is not restored here")
+        data = library.read_bytes()
+        # SQLite's own source id: "<date> <time> <check-in>".
+        self.assertIn(b"2026-06-26 20:14:12 " + package.SQLITE_CHECKIN.encode(), data)
+        self.assertIn(b"3.53.3\0", data)
+
+
 class CheckDescriptors(unittest.TestCase):
     EMPTY = {"v": 1, "plugins": {}}
 
@@ -259,18 +420,6 @@ class CompareBuilds(unittest.TestCase):
 
 
 class Arguments(unittest.TestCase):
-    def test_a_release_build_is_blocked_until_the_source_list_is_complete(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            notes = Path(tmp) / "notes.md"
-            notes.write_text("notes\n")
-            args = ["build", "--release", "--jellyfin-client-id", CLIENT, "--emby-client-id", CLIENT, "--base-url", BASE,
-                    "--timestamp", "2026-11-01T00:00:00Z", "--notes", str(notes), "--out", str(Path(tmp) / "out")]
-            stderr = io.StringIO()
-            with contextlib.redirect_stderr(stderr):
-                self.assertEqual(package.main(args), 2)
-            self.assertIn("binary releases are blocked", stderr.getvalue())
-            self.assertFalse((Path(tmp) / "out").exists())
-
     def test_release_only_flags_are_refused_on_a_development_build(self):
         self.assertEqual(package.main(["build", "--base-url", BASE, "--out", "/nonexistent/never"]), 2)
 

@@ -67,28 +67,42 @@ REPO_URL = "https://github.com/movieparadiseapp/movie-paradise-jellyfin-emby"
 class RequiredSource:
     """A library the Jellyfin package requires but does not contain (the server supplies it), and where its source is.
     `assemblies`: what the shipped DLLs reference directly (empty: needed only by another entry). `packages`: the restored
-    (NuGet id, version) whose nuspec must name `commit` (checked at every build)."""
+    (NuGet id, version) whose nuspec must name `commit` (checked at every build). `commit_from_history`: the nuspec names
+    the repository but no commit, so `commit` was found in that repository's history (`note` says how). `where`: the
+    source's address when it is not `<repository>/tree/<commit>`."""
     name: str
     license: str
     repository: str
-    commit: str | None
+    commit: str
     assemblies: tuple[str, ...] = ()
     packages: tuple[tuple[str, str], ...] = ()
     note: str = ""
+    commit_from_history: bool = False
+    where: str = ""
+
+    @property
+    def address(self) -> str:
+        return self.where or f"{self.repository}/tree/{self.commit}"
 
 
 # Every assembly the shipped Jellyfin DLLs reference DIRECTLY is our own, part of the .NET 10 shared frameworks the server
-# runs on (GPL-3.0 section 1, System Libraries), or listed here; the build refuses anything else (check_required_sources).
-# That check covers direct references only: the libraries these depend on (for example Polly 8.7.0 under
-# Jellyfin.Database.Implementations) and pinned revisions for SQLitePCLRaw 2.1.13 and the bundled SQLite are NOT
-# resolved yet, so binary releases stay blocked (BINARY_RELEASE_BLOCKED) until they are, or are documented as exempt.
+# runs on (GPL-3.0 section 1, System Libraries), or listed here with `assemblies`; the build refuses anything else
+# (check_required_sources). The entries without `assemblies` are what those libraries need in turn: every package the
+# restore of the Jellyfin host and of the projects it references resolves is listed here, or brings only assemblies of
+# those frameworks, or is one of BUILD_ONLY_PACKAGES; the build refuses anything else, and an entry the restore no
+# longer resolves (check_source_chain).
+JELLYFIN_SOURCE = "https://github.com/jellyfin/jellyfin"
+JELLYFIN_COMMIT = "83d0d0e7f76e23e2e085c8ff67d28b772d35967d"
+DOTNET_SOURCE = "https://github.com/dotnet/dotnet"
+DOTNET_COMMIT = "0427b9abbead3fa64c6655eb4290c537397131fa"
+SQLITE_CHECKIN = "d4c0e51e4aeb96955b99185ab9cde75c339e2c29c3f3f12428d364a10d782c62"
 JELLYFIN_REQUIRED_SOURCES = (
     RequiredSource(
         name="Jellyfin 12.4.0 (Jellyfin.Controller, Jellyfin.Model, Jellyfin.Common, Jellyfin.Data, "
         "Jellyfin.Database.Implementations)",
         license="GPL-3.0-only",
-        repository="https://github.com/jellyfin/jellyfin",
-        commit="83d0d0e7f76e23e2e085c8ff67d28b772d35967d",
+        repository=JELLYFIN_SOURCE,
+        commit=JELLYFIN_COMMIT,
         assemblies=("MediaBrowser.Controller", "MediaBrowser.Model", "MediaBrowser.Common", "Jellyfin.Data",
                     "Jellyfin.Database.Implementations"),
         packages=(("jellyfin.controller", "12.4.0"), ("jellyfin.model", "12.4.0"), ("jellyfin.common", "12.4.0"),
@@ -97,26 +111,97 @@ JELLYFIN_REQUIRED_SOURCES = (
     RequiredSource(
         name="Microsoft.Data.Sqlite 10.0.14",
         license="MIT",
-        repository="https://github.com/dotnet/dotnet",
-        commit="0427b9abbead3fa64c6655eb4290c537397131fa",
+        repository=DOTNET_SOURCE,
+        commit=DOTNET_COMMIT,
         assemblies=("Microsoft.Data.Sqlite",),
         packages=(("microsoft.data.sqlite.core", "10.0.14"),),
     ),
     RequiredSource(
-        name="SQLitePCLRaw 2.1.13 (used by Microsoft.Data.Sqlite)",
-        license="Apache-2.0",
-        repository="https://github.com/ericsink/SQLitePCL.raw",
-        commit=None,
-        note="its packages name the repository but no commit, and the repository has no 2.1.13 tag",
+        name="Jellyfin 12.4.0, the libraries the ones above need (Jellyfin.Extensions, Jellyfin.Naming, "
+        "Jellyfin.MediaEncoding.Keyframes)",
+        license="GPL-3.0-only",
+        repository=JELLYFIN_SOURCE,
+        commit=JELLYFIN_COMMIT,
+        packages=(("jellyfin.extensions", "12.4.0"), ("jellyfin.naming", "12.4.0"),
+                  ("jellyfin.mediaencoding.keyframes", "12.4.0")),
     ),
     RequiredSource(
-        name="SQLite (the native library SQLitePCLRaw loads)",
+        name="Entity Framework Core 10.0.14 (needed by Jellyfin.Database.Implementations)",
+        license="MIT",
+        repository=DOTNET_SOURCE,
+        commit=DOTNET_COMMIT,
+        packages=(("microsoft.entityframeworkcore", "10.0.14"), ("microsoft.entityframeworkcore.abstractions", "10.0.14"),
+                  ("microsoft.entityframeworkcore.analyzers", "10.0.14"),
+                  ("microsoft.entityframeworkcore.relational", "10.0.14")),
+    ),
+    RequiredSource(
+        name="Polly 8.7.0 (Polly, Polly.Core; needed by Jellyfin.Database.Implementations)",
+        license="BSD-3-Clause",
+        repository="https://github.com/App-vNext/Polly",
+        commit="a824c6b9258daa2879b8fa2ea768bf06bd5e6cf0",
+        packages=(("polly", "8.7.0"), ("polly.core", "8.7.0")),
+    ),
+    RequiredSource(
+        name="Diacritics 4.1.8 (needed by Jellyfin.Extensions)",
+        license="MIT",
+        repository="https://github.com/thomasgalliker/Diacritics.NET",
+        commit="574dc15fe66cf1706bc3d9ccb17b6ef4a25f5583",
+        packages=(("diacritics", "4.1.8"),),
+    ),
+    RequiredSource(
+        name="ICU4N 60.1.0-alpha.356 (ICU4N, ICU4N.Transliterator; needed by Jellyfin.Extensions)",
+        license="Apache-2.0",
+        repository="https://github.com/NightOwl888/ICU4N",
+        commit="24cbe1cab43a16f1020488e766976edae4d5d238",
+        packages=(("icu4n", "60.1.0-alpha.356"), ("icu4n.transliterator", "60.1.0-alpha.356")),
+    ),
+    RequiredSource(
+        name="J2N 2.0.0 (needed by ICU4N)",
+        license="Apache-2.0",
+        repository="https://github.com/NightOwl888/J2N",
+        commit="ca530a621b935deeb854593acba0ebd103ceb35e",
+        packages=(("j2n", "2.0.0"),),
+    ),
+    RequiredSource(
+        name="NEbml 1.1.0.5 (needed by Jellyfin.MediaEncoding.Keyframes)",
+        license="MIT",
+        repository="https://github.com/OlegZee/NEbml",
+        commit="888179c0d146a0e292100babec3b9fba4427bc5e",
+        packages=(("nebml", "1.1.0.5"),),
+    ),
+    RequiredSource(
+        name="SQLitePCLRaw 2.1.13 (needed by Microsoft.Data.Sqlite)",
+        license="Apache-2.0",
+        repository="https://github.com/ericsink/SQLitePCL.raw",
+        commit="0873d14f6dcb3a8537444679468499ab9f5a782a",
+        packages=(("sqlitepclraw.core", "2.1.13"),),
+        commit_from_history=True,
+        note="its packages name the repository but no commit, and the repository has no 2.1.13 tag: this is the commit "
+        "of its maint_21 branch that sets the version to 2.1.13, made on 2026-08-13, the day the packages were published",
+    ),
+    RequiredSource(
+        name="SQLite 3.53.3 (the native library SQLitePCLRaw loads on Jellyfin 12.4)",
         license="public domain",
         repository="https://sqlite.org/src",
-        commit=None,
-        note="the version is the one bundled with the server",
+        commit=SQLITE_CHECKIN,
+        where=f"https://sqlite.org/src/info/{SQLITE_CHECKIN}",
+        note="the check-in the e_sqlite3 library of SQLitePCLRaw.lib.e_sqlite3 2.1.13 reports as its source; that "
+        "package is built with https://github.com/ericsink/cb",
+    ),
+    RequiredSource(
+        name="Microsoft.Bcl.AsyncInterfaces 8.0.0 (a build-time dependency of the portable System.Text.Json; on .NET 10 "
+        "the runtime has these types)",
+        license="MIT",
+        repository="https://github.com/dotnet/runtime",
+        commit="5535e31a712343a63f5d7d796cd874e563e5ac14",
+        packages=(("microsoft.bcl.asyncinterfaces", "8.0.0"),),
     ),
 )
+
+
+# Restored packages that bring nothing to load (reference facades and platform tables for the netstandard2.0 libraries).
+# Named one by one: a package is not taken for build tooling just because it brings no assembly.
+BUILD_ONLY_PACKAGES = frozenset({("netstandard.library", "2.0.3"), ("microsoft.netcore.platforms", "1.1.0")})
 
 
 class PackageError(Exception):
@@ -210,14 +295,19 @@ def source_notice(commit: str, release: bool) -> str:
         "The libraries it references directly are not included here (your Jellyfin server supplies them). Their sources:",
         "",
     ]
-    for required in JELLYFIN_REQUIRED_SOURCES:
-        where = f"{required.repository}/tree/{required.commit}" if required.commit else required.repository
-        lines.append(f"- {required.name}, {required.license}: {where}" + (f" ({required.note})" if required.note else ""))
+
+    def entry(required: RequiredSource) -> str:
+        note = f" ({required.note})" if required.note else ""
+        return f"- {required.name}, {required.license}: {required.address}{note}"
+
+    lines += [entry(required) for required in JELLYFIN_REQUIRED_SOURCES if required.assemblies]
+    lines += ["", "The libraries those need in turn, also supplied by the server:", ""]
+    lines += [entry(required) for required in JELLYFIN_REQUIRED_SOURCES if not required.assemblies]
     lines += [
         "",
-        "Its other direct references are the .NET 10 runtime and the ASP.NET Core shared framework the server runs on",
-        "(System Libraries in the GPL's terms). The sources of these libraries' own dependencies are not listed yet; a",
-        "release build refuses until they are. The project's own source code is also available under the MIT License",
+        "Everything else the plugin or these libraries reference is part of the .NET 10 runtime and the ASP.NET Core",
+        "shared framework the server runs on (System Libraries in the GPL's terms). The packager checks this list against",
+        "what the build restores, every time. The project's own source code is also available under the MIT License",
         "(LICENSE).",
         "THIRD-PARTY-NOTICES.md lists every library the plugins use.",
         "",
@@ -231,18 +321,10 @@ def sdk_source_commit(nuspec: str) -> str | None:
     return found.group(1) if found else None
 
 
-# Why `build --release` refuses today (THIRD-PARTY-NOTICES.md, "Before the first binary release"). Development builds
-# and publishing the source are unaffected.
-BINARY_RELEASE_BLOCKED = (
-    "binary releases are blocked until the Jellyfin package's corresponding-source list is complete: pinned revisions "
-    "for SQLitePCLRaw 2.1.13 and the bundled SQLite, and the sources of the Jellyfin packages' own dependencies (or a "
-    "documented exemption); see THIRD-PARTY-NOTICES.md, 'Before the first binary release'"
-)
-
-
 def check_required_sources(references: set[str], framework: set[str], packages_dir: Path) -> None:
     """Every referenced assembly is our own, a shared-framework assembly or covered by JELLYFIN_REQUIRED_SOURCES, and
-    every listed package's restored nuspec names the commit the source directions give."""
+    every listed package's restored nuspec names the commit the source directions give (or, for a source whose commit
+    comes from the repository's history, names that repository and no other commit)."""
     listed = {name for required in JELLYFIN_REQUIRED_SOURCES for name in required.assemblies}
     unknown = sorted(r for r in references if not r.startswith("MovieParadise.") and r not in framework and r not in listed)
     if unknown:
@@ -252,9 +334,63 @@ def check_required_sources(references: set[str], framework: set[str], packages_d
             nuspec = packages_dir / package_id / version / f"{package_id}.nuspec"
             if not nuspec.is_file():
                 raise PackageError(f"{nuspec} is missing: restore the solution first")
-            named = sdk_source_commit(nuspec.read_text())
-            if named != required.commit:
+            text = nuspec.read_text()
+            named = sdk_source_commit(text)
+            if required.commit_from_history and named is None:
+                if f'url="{required.repository}"' not in text:
+                    raise PackageError(f"{package_id} {version} does not name {required.repository} as its source")
+            elif named != required.commit:
                 raise PackageError(f"{package_id} {version} names source commit {named}, the notices say {required.commit}")
+
+
+def restored_packages(assets: Path, seen: set[Path] | None = None) -> dict[tuple[str, str], set[str]]:
+    """What the restore of a project, and of the projects it references, resolved (its obj/project.assets.json):
+    (lower-case NuGet id, version) -> what the package brings: the names of its assemblies (to compile against, to run
+    with, or for one runtime only) and the file names of anything native. A package a referenced project keeps private
+    appears in that project's own file only, so those are read as well."""
+    seen = set() if seen is None else seen
+    if not assets.is_file():
+        raise PackageError(f"{assets} is missing: restore the project first")
+    document = json.loads(assets.read_text())
+    packages: dict[tuple[str, str], set[str]] = {}
+    for libraries in document["targets"].values():
+        for key, info in libraries.items():
+            name, version = key.split("/", 1)
+            if info.get("type") == "project":
+                project = (assets.parent.parent / document["libraries"][key]["path"]).resolve()
+                if project not in seen:
+                    seen.add(project)
+                    for found, names in restored_packages(project.parent / "obj" / "project.assets.json", seen).items():
+                        packages.setdefault(found, set()).update(names)
+                continue
+            payload = [item for part in ("compile", "runtime", "native", "runtimeTargets") for item in info.get(part, {})
+                       if not item.endswith("/_._")]
+            # An assembly by its name (the frameworks are compared by name); anything else by its file name, which no
+            # framework assembly name equals.
+            names = {Path(item).stem if item.endswith(".dll") else Path(item).name for item in payload}
+            packages.setdefault((name.lower(), version), set()).update(names)
+    return packages
+
+
+def check_source_chain(packages: dict[tuple[str, str], set[str]], framework: set[str]) -> None:
+    """The source directions cover the whole chain: every restored package is listed in JELLYFIN_REQUIRED_SOURCES, or
+    brings only assemblies of the shared frameworks the server runs on, or is one of BUILD_ONLY_PACKAGES and brings
+    nothing; and every package named in either list is one the restore still resolves, at that version."""
+    listed = {found for required in JELLYFIN_REQUIRED_SOURCES for found in required.packages}
+
+    def covered(found: tuple[str, str], names: set[str]) -> bool:
+        if found in listed:
+            return True
+        if found in BUILD_ONLY_PACKAGES:
+            return not names
+        return bool(names) and names <= framework
+
+    unknown = sorted(f"{name} {version}" for (name, version), names in packages.items() if not covered((name, version), names))
+    if unknown:
+        raise PackageError(f"the Jellyfin build restores {unknown}: add their source to JELLYFIN_REQUIRED_SOURCES")
+    stale = sorted(f"{name} {version}" for name, version in (listed | BUILD_ONLY_PACKAGES) - set(packages))
+    if stale:
+        raise PackageError(f"tools/package.py names {stale}, which the Jellyfin build no longer restores")
 
 
 def shared_framework_assemblies(major: int = 10) -> set[str]:
@@ -517,8 +653,6 @@ def write_json(path: Path, value: object) -> None:
 def cmd_build(args: argparse.Namespace) -> int:
     release = args.release
     if release:
-        raise PackageError(BINARY_RELEASE_BLOCKED)
-    if release:
         base = validate_release_inputs(
             args.jellyfin_client_id, args.emby_client_id, args.base_url, args.timestamp,
             Path(args.notes).read_text() if args.notes and Path(args.notes).is_file() else None,
@@ -552,7 +686,10 @@ def cmd_build(args: argparse.Namespace) -> int:
         scratch = Path(tmp)
         jellyfin = build_twice(JELLYFIN, ids["jellyfin"], release, scratch, commit)
         emby = build_twice(EMBY, ids["emby"], release, scratch, commit)
-        check_required_sources(assembly_references(jellyfin, scratch), shared_framework_assemblies(), nuget_packages_dir())
+        framework = shared_framework_assemblies()
+        check_required_sources(assembly_references(jellyfin, scratch), framework, nuget_packages_dir())
+        host_assets = scratch / f"{JELLYFIN.key}-source-1" / Path(JELLYFIN.project).parent / "obj" / "project.assets.json"
+        check_source_chain(restored_packages(host_assets), framework)
     read = (lambda path: committed_file(commit, path)) if release else None
 
     jellyfin_files = {**jellyfin, **license_entries(JELLYFIN, commit, release, read)}
