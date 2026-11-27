@@ -1,0 +1,20 @@
+[
+  {
+    "guid": "4e01fb82-c4ef-4559-bcce-92242853b351",
+    "name": "Movie Paradise",
+    "description": "Syncs watches, favorites and ratings between Jellyfin and Movie Paradise.",
+    "overview": "Watched titles with play counts and dates, favorites and ratings, both ways.",
+    "owner": "Movie Paradise",
+    "category": "General",
+    "versions": [
+      {
+        "version": "7.0.0.0",
+        "changelog": "Movie Paradise for Jellyfin and Emby 7.0.0\n\nThe first release.\n\n- Watched movies and episodes sync both ways, with play counts and dates.\n- Favorite movies and shows sync both ways.\n- Jellyfin: ratings out of 10 sync both ways.\n- Emby: the To Watch list as a private playlist.\n- With Premium, what is playing shows live in Movie Paradise.\n- Everyone on the server links their own Movie Paradise account with a code.\n\nNeeds Jellyfin 12.4 or Emby 4.9.1.90, or later.\nGuides: https://github.com/movieparadiseapp/movie-paradise-jellyfin-emby/tree/main/docs",
+        "targetAbi": "12.4.0.0",
+        "sourceUrl": "https://plugins.movieparadise.app/jellyfin/movieparadise-jellyfin_7.0.0.0.zip",
+        "checksum": "7d676f70c4d60fb838933b1e3393e66b",
+        "timestamp": "2026-11-27T00:00:00Z"
+      }
+    ]
+  }
+]

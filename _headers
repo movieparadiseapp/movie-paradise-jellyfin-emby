@@ -1,0 +1,15 @@
+/*
+  X-Content-Type-Options: nosniff
+
+/emby/MovieParadise.Emby.dll
+  Content-Type: application/octet-stream
+  Content-Disposition: attachment; filename="MovieParadise.Emby.dll"
+
+/emby/MovieParadise.Emby.dll.sha256
+  Content-Type: text/plain; charset=utf-8
+
+/emby/LICENSE
+  Content-Type: text/plain; charset=utf-8
+
+/jellyfin/SOURCE.md
+  Content-Type: text/plain; charset=utf-8
