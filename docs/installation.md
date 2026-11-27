@@ -4,8 +4,9 @@ The plugin runs on your media server and keeps it and Movie Paradise in step, bo
 and dates, favorites, and (Jellyfin) ratings or (Emby) the To Watch list as a playlist. Everyone on the server links their
 own Movie Paradise account. Supported: Jellyfin 12.4 and Emby 4.9 (the minimum versions the plugin is built for).
 
-The Movie Paradise app and website show the install address in their Jellyfin and Emby guides once a release is
-published (docs/releasing.md). Until then, use the webhook steps those guides show.
+The addresses, also shown in the Jellyfin and Emby guides of the Movie Paradise app and website:
+- Jellyfin repository: `https://plugins.movieparadise.app/jellyfin/manifest.json`
+- Emby download: `https://plugins.movieparadise.app/emby/MovieParadise.Emby.dll`
 
 ## Before you start
 - **Remove an old Movie Paradise webhook for this server.** While a webhook exists for Jellyfin (or Emby) in Movie
@@ -16,7 +17,7 @@ published (docs/releasing.md). Until then, use the webhook steps those guides sh
 
 ## Jellyfin
 1. In the dashboard, open Plugins, then Manage Repositories, and add a New Repository with the Movie Paradise address
-   (the one the guide gives, ending in `manifest.json`).
+   `https://plugins.movieparadise.app/jellyfin/manifest.json`.
 2. Back on Plugins, find Movie Paradise under Available, install it, then restart Jellyfin. Jellyfin checks the download's
    checksum before installing it, and by default installs later versions from the repository by itself.
 3. **Link each person** (an administrator does this): Dashboard, Plugins, Movie Paradise, then "Link" next to the
@@ -29,8 +30,8 @@ published (docs/releasing.md). Until then, use the webhook steps those guides sh
 5. **Server settings** at the bottom of the page apply after Jellyfin restarts.
 
 ## Emby
-1. Download `MovieParadise.Emby.dll` (the address the guide gives) and check it against the published `.sha256` if you
-   like.
+1. Download `MovieParadise.Emby.dll` from `https://plugins.movieparadise.app/emby/MovieParadise.Emby.dll` and check it
+   against the published `.sha256` (the same address with `.sha256` added) if you like.
 2. Put it in the plugins folder of your Emby server (in Docker: `/config/plugins`), then restart Emby.
 3. **Each person links their own account:** user menu, App Settings, then Movie Paradise (under their preferences), then
    "Link my account". The page shows a code and the address movieparadise.app/oauth/device; approve it there as above. The

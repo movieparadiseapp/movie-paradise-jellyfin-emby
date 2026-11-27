@@ -11,9 +11,12 @@
      `oauth-apps media-server <app> jellyfin` (or `emby`); only a client marked this way can claim a server for an account;
   3. check it: `oauth-apps show <app>` prints `"verified": true` and `"mediaServerProvider": "jellyfin"` (or `"emby"`).
   Each build bakes its client id (`MovieParadiseClientId`); without one, linking stays off.
-- **P-11, hosting:** where the files are served (https). Decided: the repository is
-  https://github.com/movieparadiseapp/movie-paradise-jellyfin-emby and the license is MIT (LICENSE), with the Jellyfin
-  package distributed under the GPL-3.0 (THIRD-PARTY-NOTICES.md).
+- **P-11, hosting:** decided. The repository is https://github.com/movieparadiseapp/movie-paradise-jellyfin-emby and
+  the license is MIT (LICENSE), with the Jellyfin package distributed under the GPL-3.0 (THIRD-PARTY-NOTICES.md).
+  The files are served from **https://plugins.movieparadise.app** ("Hosting" below): that is the `--base-url` of
+  every release, with no version in it, because installed Jellyfin servers keep asking
+  `/jellyfin/manifest.json` for updates and the guides give `/emby/MovieParadise.Emby.dll`. Never change those
+  two paths; what serves them can change.
 
 A development build is never released: the release is rebuilt with the production client ids.
 
@@ -24,8 +27,8 @@ From a clean, committed tree (the build refuses uncommitted changes):
 python3 tools/package.py build --release \
   --jellyfin-client-id <production jellyfin client> \
   --emby-client-id <production emby client> \
-  --base-url https://<host>/<path>/7.0.0 \
-  --timestamp 2026-11-01T00:00:00Z \
+  --base-url https://plugins.movieparadise.app \
+  --timestamp 2026-11-27T00:00:00Z \
   --notes RELEASE-NOTES.md
 ```
 
@@ -55,7 +58,8 @@ directory may hold only the known build products and exactly the shipped DLLs. T
    restore resolves a package the list in tools/package.py does not cover, or whose restored packages name other
    commits than that list). The libraries' sources are on their authors' servers: if one of those links stops
    working, the package must come down or the source must be offered from a place of ours.
-1. Upload the files above; check that each address answers and that the downloaded zip and DLL match `build-info.json`.
+1. Upload the files above ("Hosting" below); check that each address answers and that the downloaded zip and DLL
+   match `build-info.json`.
 2. Put `client-descriptors.json` into BOTH clients in the same release: the app's `assets/config/media_server_plugins.json`
    and the web's `src/config/media-server-plugins.json`, then check they agree:
 
@@ -65,6 +69,28 @@ directory may hold only the known build products and exactly the shipped DLLs. T
      --release artifacts/7.0.0.0
    ```
 3. Ship the app and deploy the website together: their Jellyfin and Emby guides lead with the plugin from then on.
+
+## Hosting
+https://plugins.movieparadise.app is a Cloudflare Worker that serves static files and runs no code
+(hosting/wrangler.jsonc, in the Movie Paradise Cloudflare account). The files it serves are exactly the `site`
+branch of this repository: the release files at the paths of the table above, a small `index.html`, and `_headers`
+(the DLL downloads under its own name; LICENSE, SOURCE.md and the checksum show as text). The branch is the
+record of what was published; the binaries are never committed to `main`.
+
+To publish a release's files:
+
+```bash
+git worktree add ../plugins-site site        # once; later: git -C ../plugins-site pull
+cp -r artifacts/7.0.0.0/jellyfin artifacts/7.0.0.0/emby ../plugins-site/   # never client-descriptors.json or build-info.json
+git -C ../plugins-site add -A && git -C ../plugins-site commit -m "7.0.0" && git -C ../plugins-site push origin site
+rm -rf hosting/public && mkdir hosting/public && git archive origin/site | tar -x -C hosting/public
+npx wrangler deploy --config hosting/wrangler.jsonc
+```
+
+A later release adds its Jellyfin zip beside the older ones and replaces `jellyfin/manifest.json`, the Emby DLL,
+its checksum and `emby/release.json`. A deploy sends the whole folder: a file missing from it stops being served.
+The address is on the movieparadise.app zone, so its firewall rules apply: after a change there, check that a
+plain client still gets the files (`curl -A "Jellyfin-Server/12.4.0" -sI https://plugins.movieparadise.app/jellyfin/manifest.json`).
 
 ## Local package smoke (development)
 `--smoke-base-url http://127.0.0.1:<port>` (loopback only) writes a development manifest for testing an install on a local

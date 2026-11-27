@@ -12,3 +12,7 @@ artifacts/
 # Python bytecode (tools/): never committed; a stray file would trip the release's clean-tree check.
 __pycache__/
 *.pyc
+# The published files, exported from the `site` branch for a deploy (docs/releasing.md, "Hosting").
+hosting/public/
+# Wrangler's local cache (hosting deploys).
+.wrangler/

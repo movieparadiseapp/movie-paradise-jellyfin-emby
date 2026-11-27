@@ -1,0 +1,16 @@
+/**
+ * plugins.movieparadise.app: where the Jellyfin repository and the Emby download are served
+ * (docs/releasing.md, "Hosting"). Static files only, no Worker code. The files are the `site`
+ * branch, exported into hosting/public before a deploy; nothing in that folder is committed here.
+ */
+{
+  "name": "movie-paradise-plugins",
+  "compatibility_date": "2026-06-13",
+  "workers_dev": false,
+  "preview_urls": false,
+  "assets": {
+    "directory": "./public",
+    "not_found_handling": "none"
+  },
+  "routes": [{ "pattern": "plugins.movieparadise.app", "custom_domain": true }]
+}
